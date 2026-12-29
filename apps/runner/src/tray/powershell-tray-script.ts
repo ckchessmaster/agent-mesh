@@ -32,11 +32,89 @@ try {
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-Add-Type -Namespace AgentMeshTray -Name NativeMethods -MemberDefinition @'
-[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
-public static extern bool DestroyIcon(System.IntPtr hIcon);
-[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
-public static extern bool SetForegroundWindow(System.IntPtr hWnd);
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Concurrent;
+using System.IO;
+using System.Text;
+using System.Threading;
+
+namespace AgentMeshTray
+{
+    public static class NativeMethods
+    {
+        [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+        public static extern bool DestroyIcon(System.IntPtr hIcon);
+        [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+        public static extern bool SetForegroundWindow(System.IntPtr hWnd);
+    }
+
+    // Dedicated background stdin reader. In Windows PowerShell 5.1
+    // (.NET Framework 4.x), Console.In is a SyncTextReader whose async read
+    // method blocks the calling thread synchronously inside NtReadFile until
+    // a line arrives or EOF occurs. Invoking that on the WinForms STA UI
+    // thread froze the entire message pump between stdin lines, so Windows
+    // could not deliver WM_RBUTTONUP / WM_LBUTTONDBLCLK and right-click /
+    // double-click on the tray icon did nothing. This reader blocks on a
+    // dedicated background thread instead and hands lines to the UI thread
+    // through a lock-free queue that the WinForms timer drains without ever
+    // blocking. C# 5 compatible (PS 5.1 Add-Type compiler): no string
+    // interpolation, no null-conditional operator, no expression-bodied
+    // members.
+    public class StdinReader
+    {
+        private readonly ConcurrentQueue<string> _queue = new ConcurrentQueue<string>();
+        private readonly StreamReader _reader;
+        private volatile bool _eof;
+        private volatile string _error;
+
+        public StdinReader()
+        {
+            // Bypass Console.In (SyncTextReader) and decode stdin as UTF-8.
+            _reader = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
+        }
+
+        public bool Eof
+        {
+            get { return _eof; }
+        }
+
+        public string Error
+        {
+            get { return _error; }
+        }
+
+        public void Start()
+        {
+            Thread thread = new Thread(RunLoop);
+            thread.IsBackground = true;
+            thread.Start();
+        }
+
+        public bool TryDequeue(out string line)
+        {
+            return _queue.TryDequeue(out line);
+        }
+
+        private void RunLoop()
+        {
+            try
+            {
+                string line;
+                while ((line = _reader.ReadLine()) != null)
+                {
+                    _queue.Enqueue(line);
+                }
+                _eof = true;
+            }
+            catch (Exception ex)
+            {
+                _error = ex.Message;
+                _eof = true;
+            }
+        }
+    }
+}
 '@
 
 [System.Windows.Forms.Application]::EnableVisualStyles()
@@ -527,32 +605,38 @@ function Process-ConfirmQueue {
   }
 }
 
-$script:readTask = [Console]::In.ReadLineAsync()
+# StdinReader blocks on a dedicated background thread and enqueues lines into
+# a lock-free ConcurrentQueue; the timer tick below only drains that queue,
+# so the WinForms STA message pump is never frozen between stdin lines and
+# right-click / double-click keep working while idle.
+$script:stdinReader = New-Object AgentMeshTray.StdinReader
+$script:stdinReader.Start()
 $script:pollTimer = New-Object System.Windows.Forms.Timer
-$script:pollTimer.Interval = 40
+$script:pollTimer.Interval = 50
 $script:pollTimer.Add_Tick({
   try {
     if ($script:disposing) { return }
-    while ($null -ne $script:readTask -and $script:readTask.IsCompleted) {
-      if ($script:readTask.IsFaulted) {
-        $msg = if ($script:readTask.Exception) { $script:readTask.Exception.Message } else { 'stdin read error' }
-        Send-TrayEvent @{ event = 'error'; message = $msg }
-        $script:disposing = $true
-        [System.Windows.Forms.Application]::Exit()
-        return
-      }
-      $line = $script:readTask.Result
-      if ($null -eq $line) {
-        $script:disposing = $true
-        [System.Windows.Forms.Application]::Exit()
-        return
-      }
+    $line = $null
+    # Read Eof BEFORE draining: the reader sets Eof only after its final
+    # Enqueue, so any line that lands between this read and the drain is
+    # still picked up by the drain (or by a later tick), and the exit below
+    # can never skip a queued line.
+    $eof = $script:stdinReader.Eof
+    while ($script:stdinReader.TryDequeue([ref]$line)) {
       $trimmed = $line.Trim()
       if ($trimmed.Length -gt 0) {
         Handle-Command $trimmed
       }
       if ($script:disposing) { return }
-      $script:readTask = [Console]::In.ReadLineAsync()
+    }
+    if ($eof) {
+      $readerError = [string]$script:stdinReader.Error
+      if ($readerError.Length -gt 0) {
+        Send-TrayEvent @{ event = 'error'; message = "stdin reader failed: $readerError" }
+      }
+      $script:disposing = $true
+      [System.Windows.Forms.Application]::Exit()
+      return
     }
   } catch {
     Send-TrayEvent @{ event = 'error'; message = $_.Exception.Message }
@@ -647,6 +731,12 @@ export class PowerShellTrayTransport implements TrayTransport {
       },
     );
     this.child = child;
+
+    // Defensive: when the tray worker exits mid-write the pipe can surface an
+    // async EPIPE on stdin. An 'error' event on a stream with no listener is
+    // rethrown as an uncaught exception (which crashed the runner daemon in
+    // PR #292), so always attach a no-op listener at spawn time.
+    child.stdin?.on('error', () => {});
 
     if (child.stdout) {
       this.rl = readline.createInterface({ input: child.stdout });

@@ -1,5 +1,14 @@
+import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { describe, expect, it } from 'vitest';
-import { WINDOWS_TRAY_WORKER_SCRIPT } from './powershell-tray-script.js';
+import {
+  PowerShellTrayTransport,
+  WINDOWS_TRAY_WORKER_SCRIPT,
+} from './powershell-tray-script.js';
 
 /**
  * Regression tests for the PowerShell 5.1 tray worker script.
@@ -15,7 +24,23 @@ import { WINDOWS_TRAY_WORKER_SCRIPT } from './powershell-tray-script.js';
  *    is needed for those non-modal operations.
  * 3. confirm uses a $script:confirmQueue drained by Process-ConfirmQueue via
  *    BeginInvoke, keeping the timer responsive during modal MessageBox dialogs.
+ * 4. stdin is read by a dedicated C# background thread (AgentMeshTray.StdinReader)
+ *    feeding a ConcurrentQueue that the WinForms timer drains non-blockingly.
+ *    [Console]::In.ReadLineAsync() in PS 5.1 blocks the calling thread
+ *    synchronously inside NtReadFile; calling it on the STA UI thread froze
+ *    the message pump between stdin lines so right-click / double-click on the
+ *    tray icon did nothing (#293).
  */
+
+const TYPE_DEF_REGEX = /Add-Type -TypeDefinition @'\r?\n([\s\S]*?)\r?\n'@/;
+
+function extractTypeDefinition(): string {
+  const match = WINDOWS_TRAY_WORKER_SCRIPT.match(TYPE_DEF_REGEX);
+  if (!match) {
+    throw new Error('Add-Type -TypeDefinition block not found in tray worker script');
+  }
+  return match[1];
+}
 describe('WINDOWS_TRAY_WORKER_SCRIPT', () => {
   it('does not call GetNewClosure() in executable code', () => {
     // Only comments may mention GetNewClosure; executable lines must not.
@@ -77,12 +102,57 @@ describe('WINDOWS_TRAY_WORKER_SCRIPT', () => {
     expect(disposeBlock).toContain('Invoke-UiAction');
   });
 
-  it('does not use [System.Threading.Tasks.Task]::Run for stdin reads', () => {
-    // The stdin reader must use ReadLineAsync polled by a WinForms Timer,
-    // not a ThreadPool Task (which has no PowerShell Runspace in PS 5.1).
+  it('reads stdin on a dedicated background thread, never on the STA UI thread', () => {
+    // Regression (#293): in PS 5.1, [Console]::In is a SyncTextReader whose
+    // async read method blocks the calling thread synchronously inside
+    // NtReadFile. Invoking it on the WinForms STA UI thread froze the message
+    // pump between stdin lines, so right-click / double-click on the tray
+    // icon did nothing. The stdin read must live on a dedicated background
+    // thread (StdinReader) feeding a lock-free queue drained by the timer.
+    expect(WINDOWS_TRAY_WORKER_SCRIPT).not.toContain('[Console]::In.ReadLineAsync()');
     expect(WINDOWS_TRAY_WORKER_SCRIPT).not.toContain('[System.Threading.Tasks.Task]::Run');
-    expect(WINDOWS_TRAY_WORKER_SCRIPT).toContain('[Console]::In.ReadLineAsync()');
+    expect(WINDOWS_TRAY_WORKER_SCRIPT).not.toContain('$script:readTask');
+    expect(WINDOWS_TRAY_WORKER_SCRIPT).toContain('class StdinReader');
+    expect(WINDOWS_TRAY_WORKER_SCRIPT).toContain('thread.IsBackground = true;');
+    expect(WINDOWS_TRAY_WORKER_SCRIPT).toContain('ConcurrentQueue<string>');
+    expect(WINDOWS_TRAY_WORKER_SCRIPT).toContain('Console.OpenStandardInput()');
+    expect(WINDOWS_TRAY_WORKER_SCRIPT).toContain('New-Object AgentMeshTray.StdinReader');
     expect(WINDOWS_TRAY_WORKER_SCRIPT).toContain('System.Windows.Forms.Timer');
+  });
+
+  it('drains the stdin queue non-blockingly in the timer tick and exits on EOF', () => {
+    const tickBlock = WINDOWS_TRAY_WORKER_SCRIPT.split('$script:pollTimer.Add_Tick({')[1]?.split(
+      '$script:pollTimer.Start()',
+    )[0];
+    expect(tickBlock).toBeDefined();
+    // The tick must only ever poll the lock-free queue — never block.
+    expect(tickBlock).toContain('while ($script:stdinReader.TryDequeue([ref]$line))');
+    expect(tickBlock).toContain('Handle-Command $trimmed');
+    expect(tickBlock).not.toContain('ReadLine');
+    // EOF (stdin closed by the runner) tears the worker down; a reader error
+    // is reported as an error event first.
+    expect(tickBlock).toContain('$script:stdinReader.Eof');
+    expect(tickBlock).toContain("event = 'error'; message = \"stdin reader failed:");
+    expect(tickBlock).toContain('[System.Windows.Forms.Application]::Exit()');
+    // The reader thread must be started before the timer begins polling.
+    const startIdx = WINDOWS_TRAY_WORKER_SCRIPT.indexOf('$script:stdinReader.Start()');
+    const timerStartIdx = WINDOWS_TRAY_WORKER_SCRIPT.indexOf('$script:pollTimer.Start()');
+    expect(startIdx).toBeGreaterThan(-1);
+    expect(timerStartIdx).toBeGreaterThan(startIdx);
+  });
+
+  it('keeps the Add-Type C# source compatible with the PS 5.1 (C# 5) compiler', () => {
+    // PS 5.1 Add-Type compiles with the legacy CodeDom C# 5 provider: no
+    // string interpolation ($"..."), no null-conditional (?.), and no
+    // expression-bodied members.
+    const csharp = extractTypeDefinition();
+    expect(csharp).not.toContain('$"');
+    expect(csharp).not.toContain('?.');
+    expect(csharp).toContain('namespace AgentMeshTray');
+    expect(csharp).toContain('public static class NativeMethods');
+    expect(csharp).toContain('public class StdinReader');
+    // Both classes must ship in the single TypeDefinition compilation.
+    expect(WINDOWS_TRAY_WORKER_SCRIPT).not.toContain('-MemberDefinition');
   });
 
   it('declares SetForegroundWindow in NativeMethods', () => {
@@ -229,3 +299,175 @@ describe('WINDOWS_TRAY_WORKER_SCRIPT', () => {
     expect(guardLine).toContain("event = 'error'");
   });
 });
+
+describe('PowerShellTrayTransport', () => {
+  it('attaches an error listener to child.stdin at spawn time (async EPIPE cannot crash the runner)', async () => {
+    // Regression (PR #292 lesson): an 'error' event emitted on a stream with
+    // no listener is rethrown as an uncaught exception. When the tray worker
+    // exits mid-write, the stdin pipe can surface an async EPIPE that would
+    // otherwise take down the runner daemon.
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentmesh-tray-transport-'));
+    const stdin = new PassThrough();
+    const child = Object.assign(new EventEmitter(), {
+      stdin,
+      stdout: null,
+      stderr: null,
+      killed: false,
+      kill: () => true,
+    });
+    const transport = new PowerShellTrayTransport({
+      tempDir,
+      spawnImpl: (() => child) as unknown as typeof spawn,
+    });
+
+    await transport.start({ onEvent: () => {} });
+
+    expect(stdin.listenerCount('error')).toBeGreaterThan(0);
+    const epipe = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' });
+    expect(() => stdin.emit('error', epipe)).not.toThrow();
+
+    await transport.dispose(50);
+    await fs.rm(tempDir, { recursive: true, force: true });
+  });
+});
+
+describe.runIf(process.platform === 'win32')(
+  'AgentMeshTray.StdinReader live PowerShell 5.1 smoke test',
+  () => {
+    it('compiles, dequeues a UTF-8 line without blocking the caller, and reports EOF', async () => {
+      const csharp = extractTypeDefinition();
+
+      const harness = [
+        "$ErrorActionPreference = 'Stop'",
+        'try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}',
+        "Add-Type -TypeDefinition @'",
+        csharp,
+        "'@",
+        '$reader = New-Object AgentMeshTray.StdinReader',
+        '$startSw = [System.Diagnostics.Stopwatch]::StartNew()',
+        '$reader.Start()',
+        '$startSw.Stop()',
+        '$dequeueSw = [System.Diagnostics.Stopwatch]::StartNew()',
+        '$line = $null',
+        '$immediate = $reader.TryDequeue([ref]$line)',
+        '$dequeueSw.Stop()',
+        "Write-Output ('start_ms=' + $startSw.ElapsedMilliseconds)",
+        "Write-Output ('dequeue_ms=' + $dequeueSw.ElapsedMilliseconds + ' immediate=' + $immediate)",
+        '$deadline = (Get-Date).AddSeconds(5)',
+        '$received = $false',
+        'while ((Get-Date) -lt $deadline) {',
+        '  if ($reader.TryDequeue([ref]$line)) {',
+        "    Write-Output ('line=' + $line)",
+        '    $received = $true',
+        '    break',
+        '  }',
+        '  Start-Sleep -Milliseconds 25',
+        '}',
+        "if (-not $received) { Write-Output 'line=TIMEOUT'; exit 1 }",
+        '$deadline = (Get-Date).AddSeconds(5)',
+        'while (-not $reader.Eof -and (Get-Date) -lt $deadline) {',
+        '  Start-Sleep -Milliseconds 25',
+        '}',
+        "Write-Output ('eof=' + $reader.Eof + ' error=[' + $reader.Error + ']')",
+      ].join('\n');
+
+      const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentmesh-stdin-reader-'));
+      const scriptPath = path.join(tempDir, 'stdin-reader-smoke.ps1');
+      await fs.writeFile(scriptPath, harness, 'utf8');
+
+      const child = spawn(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-STA',
+          '-WindowStyle',
+          'Hidden',
+          '-File',
+          scriptPath,
+        ],
+        { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
+      );
+      child.stdin?.on('error', () => {});
+
+      const payload = {
+        op: 'update_state',
+        state: { tooltip: 'AgentMesh — busy ✓', iconState: 'busy' },
+      };
+      const payloadLine = JSON.stringify(payload);
+
+      let stdoutText = '';
+      let stderrText = '';
+      let stdinWritten = false;
+      let stdinEnded = false;
+
+      const exitCode = await new Promise<number | null>((resolve, reject) => {
+        const timeout = setTimeout(() => {
+          child.kill();
+          reject(new Error('StdinReader smoke test timed out after 60s'));
+        }, 60_000);
+        child.stdout?.on('data', (chunk: Buffer) => {
+          stdoutText += chunk.toString('utf8');
+          if (!stdinWritten && stdoutText.includes('dequeue_ms=')) {
+            // The worker confirmed TryDequeue returned immediately while
+            // stdin was open and silent; now send a UTF-8 JSON line.
+            stdinWritten = true;
+            child.stdin?.write(`${payloadLine}\n`, 'utf8');
+          }
+          if (!stdinEnded && stdinWritten && stdoutText.includes('line={')) {
+            // The worker echoed the line intact; close stdin to trigger EOF.
+            stdinEnded = true;
+            child.stdin?.end();
+          }
+        });
+        child.stderr?.on('data', (chunk: Buffer) => {
+          stderrText += chunk.toString('utf8');
+        });
+        child.once('error', (err) => {
+          clearTimeout(timeout);
+          reject(err);
+        });
+        child.once('exit', (code) => {
+          clearTimeout(timeout);
+          resolve(code);
+        });
+      });
+
+      try {
+        if (exitCode !== 0) {
+          throw new Error(
+            `StdinReader smoke test exited with code ${exitCode}: ${stderrText.trim()}`,
+          );
+        }
+        const startMs = Number(/start_ms=(\d+)/.exec(stdoutText)?.[1]);
+        const dequeueMs = Number(/dequeue_ms=(\d+)/.exec(stdoutText)?.[1]);
+        const immediate = /immediate=(True|False)/.exec(stdoutText)?.[1];
+        const echoed = /line=(\{.*\})/.exec(stdoutText)?.[1];
+        const eof = /eof=(True|False)/.exec(stdoutText)?.[1];
+        const readerError = /error=\[([^\]]*)\]/.exec(stdoutText)?.[1];
+
+        // Start() must hand off to the background thread and return at once.
+        expect(startMs, 'StdinReader.Start() must return immediately').toBeLessThan(100);
+        // TryDequeue must never block, even while stdin is open and silent —
+        // this is the exact call site that used to deadlock the STA UI thread.
+        expect(dequeueMs, 'TryDequeue must not block while stdin is open and silent').toBeLessThan(
+          100,
+        );
+        expect(immediate).toBe('False');
+        // The UTF-8 JSON line (with non-ASCII characters) must survive the
+        // OpenStandardInput + UTF8Encoding(false) decode path intact.
+        expect(echoed, 'UTF-8 JSON line must be dequeued intact').toBeDefined();
+        expect(JSON.parse(echoed!)).toEqual(payload);
+        // Closing stdin must surface as Eof without a reader error.
+        expect(eof).toBe('True');
+        expect(readerError).toBe('');
+      } finally {
+        if (child.exitCode === null && !child.killed) {
+          child.kill();
+        }
+        await fs.rm(tempDir, { recursive: true, force: true });
+      }
+    }, 90_000);
+  },
+);
