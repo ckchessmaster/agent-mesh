@@ -76,6 +76,12 @@ export function isScreenshotArtifact(artifact: Pick<SessionArtifactDto, 'kind' |
   return artifact.kind === 'screenshot' || artifact.content.startsWith('data:image/');
 }
 
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export type DrawerTab = 'spec' | 'changes' | 'ship' | 'context';
 
 export interface SideDrawerProps {
@@ -179,6 +185,9 @@ export function SideDrawer({
   onStartFollowUpPatch,
   onForkSession,
 }: SideDrawerProps) {
+  // Live per-file staging cap from system settings; fall back to 25 MiB for older servers.
+  const maxStagingBytes = projectDetail?.maxAttachmentBytes ?? 26_214_400;
+
   // Spec tab state
   const [selectedArtifactName, setSelectedArtifactName] = useState<string>('spec.md');
   const [editingArtifact, setEditingArtifact] = useState(false);
@@ -1847,42 +1856,61 @@ export function SideDrawer({
                   {projectDetail.files.length === 0 ? (
                     <p className="text-[11px] text-[var(--text-muted)]">No project files uploaded.</p>
                   ) : (
-                    <div className="space-y-1.5">
-                      {projectDetail.files.map((file) => {
-                        const checked = session.projectContextSelection.fileIds.includes(file.id);
-                        return (
-                          <label
-                            key={file.id}
-                            className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1 hover:bg-[var(--bg-elevated)]"
-                          >
-                            <input
-                              type="checkbox"
-                              disabled={savingContextSelection}
-                              checked={checked}
-                              onChange={async () => {
-                                setSavingContextSelection(true);
-                                try {
-                                  const current = session.projectContextSelection;
-                                  const nextFileIds = checked
-                                    ? current.fileIds.filter((id) => id !== file.id)
-                                    : [...current.fileIds, file.id];
-                                  await onUpdateProjectContextSelection({
-                                    ...current,
-                                    fileIds: nextFileIds,
-                                  });
-                                } finally {
-                                  setSavingContextSelection(false);
-                                }
-                              }}
-                              className="accent-indigo-600"
-                            />
-                            <span className="truncate text-[var(--text-primary)]">
-                              {file.filename}
-                            </span>
-                          </label>
-                        );
-                      })}
-                    </div>
+                    <>
+                      <p className="mb-2 text-[11px] text-[var(--text-muted)]">
+                        Checked files stage into <code className="font-mono">.agentmesh/project-files/</code> on
+                        the next turn (max {formatBytes(maxStagingBytes)} each).
+                      </p>
+                      <div className="space-y-1.5">
+                        {projectDetail.files.map((file) => {
+                          const checked = session.projectContextSelection.fileIds.includes(file.id);
+                          const overLimit = file.sizeBytes > maxStagingBytes;
+                          return (
+                            <label
+                              key={file.id}
+                              className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1 hover:bg-[var(--bg-elevated)]"
+                            >
+                              <input
+                                type="checkbox"
+                                disabled={savingContextSelection}
+                                checked={checked}
+                                onChange={async () => {
+                                  setSavingContextSelection(true);
+                                  try {
+                                    const current = session.projectContextSelection;
+                                    const nextFileIds = checked
+                                      ? current.fileIds.filter((id) => id !== file.id)
+                                      : [...current.fileIds, file.id];
+                                    await onUpdateProjectContextSelection({
+                                      ...current,
+                                      fileIds: nextFileIds,
+                                    });
+                                  } finally {
+                                    setSavingContextSelection(false);
+                                  }
+                                }}
+                                className="accent-indigo-600"
+                              />
+                              <span className="truncate text-[var(--text-primary)]">
+                                {file.filename}
+                              </span>
+                              <span className="ml-auto shrink-0 text-[10px] text-[var(--text-muted)]">
+                                {formatBytes(file.sizeBytes)}
+                              </span>
+                              {overLimit ? (
+                                <span className="shrink-0 rounded bg-rose-500/15 px-1 py-0.5 text-[9px] font-medium text-rose-700 dark:text-rose-400">
+                                  Exceeds {formatBytes(maxStagingBytes)} limit — skipped on turn
+                                </span>
+                              ) : !checked ? (
+                                <span className="shrink-0 text-[10px] text-[var(--text-muted)]">
+                                  Not opted in
+                                </span>
+                              ) : null}
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </>
                   )}
                 </div>
 

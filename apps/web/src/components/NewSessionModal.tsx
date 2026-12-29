@@ -20,6 +20,7 @@ import type {
   ProjectContextSelection,
   ProjectDetailResponse,
   ProjectDto,
+  ProjectFileDto,
   ProviderStatusItem,
   RepoDto,
   RoutingPolicyDto,
@@ -39,6 +40,80 @@ import {
   getRunnerTargetWarnings,
   runnerTargetWarningToneClasses,
 } from '../utils/runner-target';
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export interface ProjectContextFilePickerProps {
+  files: ProjectFileDto[];
+  /** Live per-file staging cap in bytes; files above it will be skipped on turn. */
+  maxStagingBytes: number;
+  selectedFileIds: string[];
+  onToggleFile: (fileId: string) => void;
+  onSelectAll: () => void;
+  onClearAll: () => void;
+}
+
+/**
+ * Presentational project-file opt-in picker for the New Session modal. Extracted so
+ * the per-file size + over-limit warning UI is unit-testable via SSR (the modal itself
+ * fetches project detail in an effect, which static rendering does not run).
+ */
+export function ProjectContextFilePicker({
+  files,
+  maxStagingBytes,
+  selectedFileIds,
+  onToggleFile,
+  onSelectAll,
+  onClearAll,
+}: ProjectContextFilePickerProps) {
+  if (files.length === 0) {
+    return null;
+  }
+  const allSelected = selectedFileIds.length === files.length;
+  return (
+    <div>
+      <div className="mb-1 flex items-center justify-between font-semibold text-[var(--text-secondary)]">
+        <span>Files</span>
+        <button
+          type="button"
+          onClick={allSelected ? onClearAll : onSelectAll}
+          className="text-[10px] text-indigo-700 dark:text-indigo-400 hover:underline"
+        >
+          {allSelected ? 'Clear' : 'Select all'}
+        </button>
+      </div>
+      <div className="max-h-24 space-y-1 overflow-y-auto">
+        {files.map((f) => (
+          <label key={f.id} className="flex cursor-pointer items-center gap-2">
+            <input
+              type="checkbox"
+              checked={selectedFileIds.includes(f.id)}
+              onChange={() => onToggleFile(f.id)}
+              className="accent-indigo-600"
+            />
+            <span className="truncate">{f.filename}</span>
+            <span className="ml-auto shrink-0 text-[10px] text-[var(--text-muted)]">
+              {formatBytes(f.sizeBytes)}
+            </span>
+            {f.sizeBytes > maxStagingBytes && (
+              <span className="shrink-0 rounded bg-rose-500/15 px-1 py-0.5 text-[9px] font-medium text-rose-700 dark:text-rose-400">
+                Over {formatBytes(maxStagingBytes)} limit
+              </span>
+            )}
+          </label>
+        ))}
+      </div>
+      <p className="mt-1 text-[10px] text-[var(--text-muted)]">
+        Files are opt-in and only checked items stage into{' '}
+        <code className="font-mono">.agentmesh/project-files/</code>.
+      </p>
+    </div>
+  );
+}
 
 export interface NewSessionModalProps {
   projects: ProjectDto[];
@@ -214,6 +289,9 @@ export function NewSessionModal({
     contextSelection.fileIds.length +
     contextSelection.artifactIds.length +
     contextSelection.envKeys.length;
+
+  // Live per-file staging cap from system settings; fall back to 25 MiB for older servers.
+  const maxStagingBytes = projectDetail?.maxAttachmentBytes ?? 26_214_400;
 
   const uploadFiles = async (files: File[]) => {
     if (files.length === 0) return;
@@ -649,50 +727,31 @@ export function NewSessionModal({
 
               {contextOpen && (
                 <div className="space-y-2.5 border-t border-[var(--border-subtle)] p-3 text-[11px]">
-                  {projectDetail.files.length > 0 && (
-                    <div>
-                      <div className="mb-1 flex items-center justify-between font-semibold text-[var(--text-secondary)]">
-                        <span>Files</span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setContextSelection((prev) => ({
-                              ...prev,
-                              fileIds:
-                                prev.fileIds.length === projectDetail.files.length
-                                  ? []
-                                  : projectDetail.files.map((f) => f.id),
-                            }))
-                          }
-                          className="text-[10px] text-indigo-700 dark:text-indigo-400 hover:underline"
-                        >
-                          {contextSelection.fileIds.length === projectDetail.files.length
-                            ? 'Clear'
-                            : 'Select all'}
-                        </button>
-                      </div>
-                      <div className="max-h-24 space-y-1 overflow-y-auto">
-                        {projectDetail.files.map((f) => (
-                          <label key={f.id} className="flex cursor-pointer items-center gap-2">
-                            <input
-                              type="checkbox"
-                              checked={contextSelection.fileIds.includes(f.id)}
-                              onChange={() =>
-                                setContextSelection((prev) => ({
-                                  ...prev,
-                                  fileIds: prev.fileIds.includes(f.id)
-                                    ? prev.fileIds.filter((id) => id !== f.id)
-                                    : [...prev.fileIds, f.id],
-                                }))
-                              }
-                              className="accent-indigo-600"
-                            />
-                            <span className="truncate">{f.filename}</span>
-                          </label>
-                        ))}
-                      </div>
-                    </div>
-                  )}
+                  <ProjectContextFilePicker
+                    files={projectDetail.files}
+                    maxStagingBytes={maxStagingBytes}
+                    selectedFileIds={contextSelection.fileIds}
+                    onToggleFile={(fileId) =>
+                      setContextSelection((prev) => ({
+                        ...prev,
+                        fileIds: prev.fileIds.includes(fileId)
+                          ? prev.fileIds.filter((id) => id !== fileId)
+                          : [...prev.fileIds, fileId],
+                      }))
+                    }
+                    onSelectAll={() =>
+                      setContextSelection((prev) => ({
+                        ...prev,
+                        fileIds: projectDetail.files.map((f) => f.id),
+                      }))
+                    }
+                    onClearAll={() =>
+                      setContextSelection((prev) => ({
+                        ...prev,
+                        fileIds: [],
+                      }))
+                    }
+                  />
 
                   {projectDetail.artifacts.length > 0 && (
                     <div>
