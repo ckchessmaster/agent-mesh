@@ -107,6 +107,7 @@ export const EnvSchema = z.object({
   MCP_RATE_LIMIT_MAX: z.coerce.number().int().min(1).default(60),
   MCP_IP_RATE_LIMIT_MAX: z.coerce.number().int().min(1).default(120),
   MCP_AUTH_FAIL_RATE_LIMIT_MAX: z.coerce.number().int().min(1).default(15),
+  API_AUTH_FAIL_RATE_LIMIT_MAX: z.coerce.number().int().min(1).default(60),
   MCP_PUBLIC_RESOURCE_URL: optionalUrlString,
   MCP_DELEGATED_DISCOVERY_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
   MCP_DELEGATED_CALL_TIMEOUT_MS: z.coerce.number().int().positive().default(30_000),
@@ -197,6 +198,7 @@ export interface AppConfig {
   mcpRateLimitMax: number;
   mcpIpRateLimitMax: number;
   mcpAuthFailRateLimitMax: number;
+  apiAuthFailRateLimitMax: number;
   mcpPublicResourceUrl?: string;
   mcpDelegatedDiscoveryTimeoutMs: number;
   mcpDelegatedCallTimeoutMs: number;
@@ -345,6 +347,7 @@ export function loadConfig(
     mcpRateLimitMax: parsed.MCP_RATE_LIMIT_MAX,
     mcpIpRateLimitMax: parsed.MCP_IP_RATE_LIMIT_MAX,
     mcpAuthFailRateLimitMax: parsed.MCP_AUTH_FAIL_RATE_LIMIT_MAX,
+    apiAuthFailRateLimitMax: parsed.API_AUTH_FAIL_RATE_LIMIT_MAX,
     mcpPublicResourceUrl: parsed.MCP_PUBLIC_RESOURCE_URL,
     mcpDelegatedDiscoveryTimeoutMs: parsed.MCP_DELEGATED_DISCOVERY_TIMEOUT_MS,
     mcpDelegatedCallTimeoutMs: parsed.MCP_DELEGATED_CALL_TIMEOUT_MS,

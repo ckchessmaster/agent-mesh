@@ -4,6 +4,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import type { JWTPayload, JWTVerifyGetKey } from 'jose';
 import type { ApiKeyStore } from './api-key-store.js';
+import { RateLimiter } from './rate-limiter.js';
 
 export type AuthMethod = 'static_api_key' | 'oidc_jwt' | 'dev_bypass' | 'api_key';
 
@@ -69,6 +70,14 @@ export interface AuthVerifier {
   readonly isDevBypass: boolean;
   verifyToken(token: string): Promise<AuthenticatedUser | null>;
   verifyRequest(request: FastifyRequest): Promise<AuthenticatedUser | null>;
+  /**
+   * Verifies a token strictly as an OIDC JWT (cached JWKS + issuer/audience/
+   * allowlist rules). Never consults the static API key or the external
+   * `am_...` API key store, so a structurally valid OIDC JWT can safely bypass
+   * a locked-out IP's failed-auth bucket without weakening brute-force
+   * protection. Optional (absent when OIDC is not configured).
+   */
+  verifyOidcToken?(token: string): Promise<AuthenticatedUser | null>;
   isPublicPath(pathname: string): boolean;
   getPublicAuthConfig(): PublicAuthConfig;
 }
@@ -97,6 +106,17 @@ const BENCHMARK_STREAM_PATH_REGEX = /^\/api\/benchmarks\/runs\/[^/]+\/stream$/;
 const STRATA_STREAM_PATH = '/api/strata/stream';
 const CLI_LOGIN_WS_PATH = '/ws/cli-login';
 const NPX_SKILL_INSTALL_WS_PATH = '/ws/npx-skill-install';
+
+/** Routes permitted to authenticate via `?token=` (SSE streams + CLI WS routes). */
+export function allowsQueryTokenPath(pathname: string): boolean {
+  return (
+    SSE_STREAM_PATH_REGEX.test(pathname) ||
+    BENCHMARK_STREAM_PATH_REGEX.test(pathname) ||
+    pathname === STRATA_STREAM_PATH ||
+    pathname === CLI_LOGIN_WS_PATH ||
+    pathname === NPX_SKILL_INSTALL_WS_PATH
+  );
+}
 
 /**
  * Constant-time string comparison via SHA-256 digest comparison so differing
@@ -182,6 +202,20 @@ function extractBearerToken(authHeader: string | undefined): string | null {
   if (!authHeader) return null;
   const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
   return match?.[1]?.trim() || null;
+}
+
+/**
+ * Structural pre-check for OIDC JWT bypass candidates: three non-empty
+ * dot-separated base64url segments, and not an AgentMesh API key
+ * (`am_...` static key or `amm_...` MCP key). Never proves cryptographic
+ * validity — that is `verifyOidcToken`'s job — but stops obvious non-JWT
+ * tokens from burning bypass CPU.
+ */
+export function looksLikeJwt(token: string): boolean {
+  const trimmed = token.trim();
+  if (!trimmed || trimmed.startsWith('am_') || trimmed.startsWith('amm_')) return false;
+  const parts = trimmed.split('.');
+  return parts.length === 3 && parts.every((part) => part.length > 0);
 }
 
 function extractQueryToken(request: FastifyRequest): string | null {
@@ -384,14 +418,7 @@ export function createAuthVerifier(
   const isAuthEnabled = Boolean(staticApiKey || oidcIssuer);
   const isDevBypass = !isAuthEnabled;
   const publicPaths = options.publicPathPrefixes ?? DEFAULT_PUBLIC_PATHS;
-  const allowQueryToken =
-    options.allowQueryToken ??
-    ((pathname: string) =>
-      SSE_STREAM_PATH_REGEX.test(pathname) ||
-      BENCHMARK_STREAM_PATH_REGEX.test(pathname) ||
-      pathname === STRATA_STREAM_PATH ||
-      pathname === CLI_LOGIN_WS_PATH ||
-      pathname === NPX_SKILL_INSTALL_WS_PATH);
+  const allowQueryToken = options.allowQueryToken ?? allowsQueryTokenPath;
   const fetchFn = options.fetchFn ?? fetch;
 
   const oidcVerifier = oidcIssuer
@@ -536,6 +563,9 @@ export function createAuthVerifier(
     isDevBypass,
     verifyToken,
     verifyRequest,
+    // OIDC-only verification for the locked-out-IP JWT bypass path; never
+    // consults static API keys or the external `am_...` key store.
+    verifyOidcToken: oidcIssuer ? verifyOidcJwt : undefined,
     isPublicPath,
     getPublicAuthConfig,
   };
@@ -544,6 +574,13 @@ export function createAuthVerifier(
 export interface RegisterAuthHookOptions {
   /** Optional IP failed-auth limiter applied before touching `apiKeyStore` / Postgres. */
   authFailLimiter?: Pick<import('./rate-limiter.js').RateLimiter, 'check' | 'consume'>;
+  /**
+   * Secondary limiter for OIDC-JWT bypass attempts during an active lockout:
+   * at most this many *failed* bypass verifications per IP per window, so
+   * forged 3-segment JWTs cannot turn the bypass into a CPU DoS. Defaults to
+   * 5 failed bypass checks per IP per 10 s.
+   */
+  jwtBypassFailLimiter?: Pick<import('./rate-limiter.js').RateLimiter, 'check' | 'consume'>;
 }
 
 export function registerAuthHook(
@@ -558,6 +595,9 @@ export function registerAuthHook(
   }
 
   const authFailLimiter = options.authFailLimiter;
+  const jwtBypassFailLimiter =
+    options.jwtBypassFailLimiter ??
+    new RateLimiter({ windowMs: 10_000, max: 5 });
 
   app.addHook('onRequest', async (request: FastifyRequest, reply: FastifyReply) => {
     if (request.method === 'OPTIONS') {
@@ -573,6 +613,26 @@ export function registerAuthHook(
       const check = authFailLimiter.check(request.ip);
       if (!check.allowed) {
         reply.header('Retry-After', String(check.resetAfterSec));
+        // Valid OIDC JWTs may bypass a locked-out IP bucket (never on /v1/*,
+        // which stays strictly fail-closed). The bypass never resets the IP
+        // failure bucket; repeated forged JWTs trip `jwtBypassFailLimiter`.
+        if (!isOpenAiApiPath(pathname) && verifier.verifyOidcToken) {
+          const authHeader = request.headers.authorization;
+          const bearer = extractBearerToken(
+            typeof authHeader === 'string' ? authHeader : undefined,
+          );
+          const candidate =
+            bearer ??
+            (allowsQueryTokenPath(pathname) ? extractQueryToken(request) : null);
+          if (candidate && looksLikeJwt(candidate) && jwtBypassFailLimiter.check(request.ip).allowed) {
+            const bypassedUser = await verifier.verifyOidcToken(candidate);
+            if (bypassedUser) {
+              request.user = bypassedUser;
+              return;
+            }
+            jwtBypassFailLimiter.consume(request.ip);
+          }
+        }
         if (isOpenAiApiPath(pathname)) {
           return reply.code(429).send({
             error: {

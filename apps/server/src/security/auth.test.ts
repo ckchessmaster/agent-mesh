@@ -1,17 +1,20 @@
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import Fastify from 'fastify';
+import Fastify, { type FastifyInstance } from 'fastify';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
+  allowsQueryTokenPath,
   constantTimeEqual,
   createAuthVerifier,
   isOpenAiApiPath,
+  looksLikeJwt,
   registerAuthHook,
   verifyRunnerAuth,
   verifyRunnerSecret,
 } from './auth.js';
 import { InMemoryApiKeyStore } from './api-key-store.js';
+import { RateLimiter } from './rate-limiter.js';
 
 async function buildProtectedTestApp(config: Parameters<typeof createAuthVerifier>[0]) {
   const app = Fastify({ logger: false });
@@ -372,6 +375,236 @@ describe('Authentication middleware (dual static API key + Authentik OIDC JWT)',
       tokenId: null,
     });
     expect(verifyRunnerAuth(undefined, { requireAuth: false }).authenticated).toBe(true);
+  });
+});
+
+describe('Locked-out IP JWT bypass (mobile wake-up 429-storm regression)', () => {
+  let jwksServer: ReturnType<typeof createServer>;
+  let issuerUrl: string;
+  let privateKey: Awaited<ReturnType<typeof generateKeyPair>>['privateKey'];
+  const keyId = 'test-rsa-key-lockout';
+
+  beforeAll(async () => {
+    const keypair = await generateKeyPair('RS256');
+    privateKey = keypair.privateKey;
+    const publicJwk = await exportJWK(keypair.publicKey);
+    publicJwk.kid = keyId;
+    publicJwk.alg = 'RS256';
+    publicJwk.use = 'sig';
+
+    jwksServer = createServer((req, res) => {
+      if (req.url === '/.well-known/openid-configuration') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            issuer: issuerUrl,
+            jwks_uri: `${issuerUrl}/jwks`,
+          }),
+        );
+        return;
+      }
+      if (req.url === '/jwks') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ keys: [publicJwk] }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => {
+      jwksServer.listen(0, '127.0.0.1', () => resolve());
+    });
+    const address = jwksServer.address() as AddressInfo;
+    issuerUrl = `http://127.0.0.1:${address.port}`;
+  });
+
+  afterAll(async () => {
+    await new Promise<void>((resolve, reject) => {
+      jwksServer.close((err) => (err ? reject(err) : resolve()));
+    });
+  });
+
+  // Lazy: `issuerUrl` is only assigned in beforeAll, after the describe body runs.
+  const oidcConfig = (): Parameters<typeof createAuthVerifier>[0] => ({
+    oidcIssuer: issuerUrl,
+    oidcAudience: 'agentmesh-web',
+    oidcClientId: 'agentmesh-web',
+    staticApiKey: 'lockout-test-static-key',
+  });
+
+  async function buildLockoutApp(verifier = createAuthVerifier(oidcConfig())) {
+    const app = Fastify({ logger: false });
+    const authFailLimiter = new RateLimiter({ windowMs: 60_000, max: 2 });
+    registerAuthHook(app, verifier, { authFailLimiter });
+    app.get('/api/repos', async (req) => ({ user: req.user }));
+    app.get('/api/sessions/:id/stream', async (req) => ({ user: req.user }));
+    app.post('/v1/chat/completions', async (req) => ({ user: req.user }));
+    return { app, authFailLimiter, verifier };
+  }
+
+  async function validJwt(overrides: Record<string, unknown> = {}): Promise<string> {
+    return new SignJWT({
+      email: 'alice@example.com',
+      ...overrides,
+    })
+      .setProtectedHeader({ alg: 'RS256', kid: keyId })
+      .setSubject('user-alice')
+      .setIssuer(issuerUrl)
+      .setAudience('agentmesh-web')
+      .setIssuedAt()
+      .setExpirationTime('5m')
+      .sign(privateKey);
+  }
+
+  /** Drives the shared IP failure bucket to lockout (max 2 within the window). */
+  async function tripLockout(app: FastifyInstance): Promise<void> {
+    const bad = { authorization: 'Bearer definitely-not-a-valid-token' };
+    const r1 = await app.inject({ method: 'GET', url: '/api/repos', headers: bad });
+    const r2 = await app.inject({ method: 'GET', url: '/api/repos', headers: bad });
+    expect(r1.statusCode).toBe(401);
+    expect(r2.statusCode).toBe(401);
+    const locked = await app.inject({ method: 'GET', url: '/api/repos' });
+    expect(locked.statusCode).toBe(429);
+  }
+
+  it('lets a valid OIDC JWT bypass the lockout without clearing the failure bucket', async () => {
+    const { app } = await buildLockoutApp();
+    await tripLockout(app);
+    const jwt = await validJwt();
+
+    // Regular (non-/v1/*) routes accept a freshly verified OIDC JWT during lockout.
+    const okRes = await app.inject({
+      method: 'GET',
+      url: '/api/repos',
+      headers: { authorization: `Bearer ${jwt}` },
+    });
+    expect(okRes.statusCode).toBe(200);
+    expect(okRes.json().user).toMatchObject({
+      subject: 'user-alice',
+      authMethod: 'oidc_jwt',
+    });
+
+    // SSE stream routes may also present the JWT via ?token= query.
+    const streamRes = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/sess-1/stream?token=${encodeURIComponent(jwt)}`,
+    });
+    expect(streamRes.statusCode).toBe(200);
+    expect(streamRes.json().user).toMatchObject({ authMethod: 'oidc_jwt' });
+
+    // The bypass NEVER resets the IP failure bucket: unauthenticated requests
+    // from the same IP keep getting 429 with Retry-After.
+    const stillLocked = await app.inject({ method: 'GET', url: '/api/repos' });
+    expect(stillLocked.statusCode).toBe(429);
+    expect(stillLocked.headers['retry-after']).toBeTruthy();
+
+    // Query tokens only count on query-token-allowed paths (SSE/WS), not REST routes.
+    const queryOnRest = await app.inject({
+      method: 'GET',
+      url: `/api/repos?token=${encodeURIComponent(jwt)}`,
+    });
+    expect(queryOnRest.statusCode).toBe(429);
+
+    await app.close();
+  });
+
+  it('keeps /v1/*, expired JWTs, static API keys, and unauthenticated requests fail-closed during lockout', async () => {
+    const { app } = await buildLockoutApp();
+    await tripLockout(app);
+    const jwt = await validJwt();
+
+    // /v1/* stays strictly pre-verify fail-closed even with a valid JWT.
+    const v1Res = await app.inject({
+      method: 'POST',
+      url: '/v1/chat/completions',
+      headers: { authorization: `Bearer ${jwt}` },
+    });
+    expect(v1Res.statusCode).toBe(429);
+    expect(v1Res.json().error.code).toBe('rate_limit_exceeded');
+
+    // A valid static API key does NOT bypass (verifyOidcToken never accepts it).
+    const staticRes = await app.inject({
+      method: 'GET',
+      url: '/api/repos',
+      headers: { authorization: 'Bearer lockout-test-static-key' },
+    });
+    expect(staticRes.statusCode).toBe(429);
+
+    // Expired OIDC JWTs do not bypass either.
+    const expiredJwt = await new SignJWT({})
+      .setProtectedHeader({ alg: 'RS256', kid: keyId })
+      .setSubject('user-alice')
+      .setIssuer(issuerUrl)
+      .setAudience('agentmesh-web')
+      .setIssuedAt(Math.floor(Date.now() / 1000) - 3600)
+      .setExpirationTime(Math.floor(Date.now() / 1000) - 10)
+      .sign(privateKey);
+    const expiredRes = await app.inject({
+      method: 'GET',
+      url: '/api/repos',
+      headers: { authorization: `Bearer ${expiredJwt}` },
+    });
+    expect(expiredRes.statusCode).toBe(429);
+
+    // am_/amm_ prefixed keys never look like JWTs and never bypass.
+    for (const key of ['am_realkey123', 'amm_realkey123']) {
+      const res = await app.inject({
+        method: 'GET',
+        url: '/api/repos',
+        headers: { authorization: `Bearer ${key}` },
+      });
+      expect(res.statusCode).toBe(429);
+    }
+
+    await app.close();
+  });
+
+  it('trips the secondary bypass limiter on forged JWTs and stops re-verifying them', async () => {
+    // Real verifier shape, but verifyOidcToken is a spy that always rejects:
+    // models an attacker spamming forged 3-segment tokens during a lockout.
+    const real = createAuthVerifier(oidcConfig());
+    const verifyOidcToken = vi.fn(async () => null);
+    const verifier = { ...real, verifyOidcToken };
+    const { app } = await buildLockoutApp(verifier);
+    await tripLockout(app);
+
+    // The default bypass limiter allows at most 5 failed verifications per
+    // IP per 10 s; the 6th forged token must not reach verifyOidcToken.
+    const forged = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJhdnN1YiJ9.Zm9yZ2VkLXNpZw';
+    for (let i = 0; i < 6; i += 1) {
+      const res = await app.inject({
+        method: 'GET',
+        url: '/api/repos',
+        headers: { authorization: `Bearer ${forged}` },
+      });
+      expect(res.statusCode).toBe(429);
+    }
+    expect(verifyOidcToken).toHaveBeenCalledTimes(5);
+
+    await app.close();
+  });
+
+  it('classifies JWT-shaped tokens and query-token paths structurally', () => {
+    expect(looksLikeJwt('aaa.bbb.ccc')).toBe(true);
+    expect(looksLikeJwt('  aaa.bbb.ccc  ')).toBe(true);
+    expect(looksLikeJwt('am_statickey123')).toBe(false);
+    expect(looksLikeJwt('amm_mcpkey123')).toBe(false);
+    expect(looksLikeJwt('')).toBe(false);
+    expect(looksLikeJwt('   ')).toBe(false);
+    expect(looksLikeJwt('twosegment.key')).toBe(false);
+    expect(looksLikeJwt('four.segments.here.now')).toBe(false);
+    expect(looksLikeJwt('header..signature')).toBe(false);
+    // A 3-segment string with empty middle segment is rejected.
+    expect(looksLikeJwt('a..c')).toBe(false);
+
+    expect(allowsQueryTokenPath('/api/sessions/sess-1/stream')).toBe(true);
+    expect(allowsQueryTokenPath('/api/benchmarks/runs/run-1/stream')).toBe(true);
+    expect(allowsQueryTokenPath('/api/strata/stream')).toBe(true);
+    expect(allowsQueryTokenPath('/ws/cli-login')).toBe(true);
+    expect(allowsQueryTokenPath('/ws/npx-skill-install')).toBe(true);
+    expect(allowsQueryTokenPath('/api/repos')).toBe(false);
+    expect(allowsQueryTokenPath('/api/auth/me')).toBe(false);
   });
 });
 

@@ -950,8 +950,8 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
         buildRunnerFleetDefaults(next, systemSettingsService.getSnapshot().sources),
       );
     }
-    if (changedSet.has('mcpAuthFailRateLimitMax')) {
-      apiAuthFailLimiter.setMax(next.mcpAuthFailRateLimitMax);
+    if (changedSet.has('apiAuthFailRateLimitMax')) {
+      apiAuthFailLimiter.setMax(next.apiAuthFailRateLimitMax);
     }
     if (changedSet.has('runnerUpdateGithubRepo')) {
       runnerReleaseResolver.updateRepo(next.runnerUpdateGithubRepo);
@@ -1027,9 +1027,10 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   // Global authentication hook (public paths bypass automatically)
   const apiAuthFailLimiter = new RateLimiter({
     windowMs: 60_000,
-    // Settings-backed: DB-persisted lockout limit applies from first boot
-    // (and is re-applied per-request by the MCP endpoint's dynamic security).
-    max: settingsValues.mcpAuthFailRateLimitMax,
+    // Settings-backed Web/REST auth-fail lockout limit. `/mcp` keeps its own
+    // `mcpAuthFailRateLimitMax` budget inside the MCP endpoint's dynamic
+    // security config, so the two limits stay independent.
+    max: settingsValues.apiAuthFailRateLimitMax,
   });
   registerAuthHook(app, authVerifier, { authFailLimiter: apiAuthFailLimiter });
 

@@ -61,6 +61,52 @@ describe('ApiClient', () => {
     await expect(client.getDiff('sess-1')).rejects.toBeInstanceOf(ApiError);
   });
 
+  it('attaches retryAfterSec from a numeric Retry-After header on 429 responses', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      new Response(
+        JSON.stringify({
+          error: 'too_many_requests',
+          message: 'Too many failed authentication attempts. Please try again later.',
+        }),
+        {
+          status: 429,
+          headers: { 'content-type': 'application/json', 'retry-after': '30' },
+        },
+      ),
+    );
+    const client = new ApiClient({ fetchImpl: fetchMock });
+
+    const err = await client.getMe({ skipAuthRecovery: true }).catch((e) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err).toMatchObject({ status: 429, retryAfterSec: 30 });
+  });
+
+  it('clamps sub-second Retry-After values to 1 and ignores non-numeric headers', async () => {
+    const subSecond = new Response('{}', {
+      status: 429,
+      headers: { 'content-type': 'application/json', 'retry-after': '0.4' },
+    });
+    const httpClient = new ApiClient({
+      fetchImpl: vi.fn<typeof fetch>(async () => subSecond.clone()),
+    });
+    const err = await httpClient.getMe({ skipAuthRecovery: true }).catch((e) => e);
+    expect(err).toMatchObject({ status: 429, retryAfterSec: 1 });
+
+    const httpDate = new Response('{}', {
+      status: 429,
+      headers: {
+        'content-type': 'application/json',
+        'retry-after': 'Wed, 21 Oct 2026 07:28:00 GMT',
+      },
+    });
+    const dateClient = new ApiClient({
+      fetchImpl: vi.fn<typeof fetch>(async () => httpDate.clone()),
+    });
+    const dateErr = await dateClient.getMe({ skipAuthRecovery: true }).catch((e) => e);
+    expect(dateErr).toBeInstanceOf(ApiError);
+    expect(dateErr.retryAfterSec).toBeUndefined();
+  });
+
   it('sends multipart upload for attachments and a JSON payload for ship', async () => {
     const fetchMock = vi.fn<typeof fetch>(async (input) => {
       const url = String(input);

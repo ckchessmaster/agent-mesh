@@ -23,7 +23,7 @@ export const FIELD_META: Record<SystemSettingKey, FieldMeta> = {
   mcpMaxBatchSize: { label: 'Max batch size', kind: 'int', description: 'JSON-RPC batch entries per /mcp request' },
   mcpRateLimitMax: { label: 'Per-key rate limit', kind: 'int', description: 'Requests per minute per MCP key' },
   mcpIpRateLimitMax: { label: 'Per-IP rate limit', kind: 'int', description: 'Pre-auth requests per minute per client IP' },
-  mcpAuthFailRateLimitMax: { label: 'Auth-fail lockout limit', kind: 'int', description: 'Failed auth attempts per minute per IP' },
+  mcpAuthFailRateLimitMax: { label: 'Auth-fail lockout limit', kind: 'int', description: 'Failed /mcp auth attempts per minute per IP' },
   mcpTestTimeoutMs: { label: 'MCP test probe timeout', kind: 'int', unit: 'ms', description: 'Runner-side "Test connection" budget' },
   mcpDelegatedDiscoveryTimeoutMs: { label: 'Discovery timeout', kind: 'int', unit: 'ms' },
   mcpDelegatedCallTimeoutMs: { label: 'Tool call timeout', kind: 'int', unit: 'ms' },
@@ -47,6 +47,12 @@ export const FIELD_META: Record<SystemSettingKey, FieldMeta> = {
     unit: 'ms',
     description:
       'How often the server checks whether opted-in projects are due for their daily 03:00 UTC scan.',
+  },
+  apiAuthFailRateLimitMax: {
+    label: 'Web API auth-fail lockout limit',
+    kind: 'int',
+    description:
+      'Failed Web/REST auth attempts per minute per IP (valid OIDC JWTs bypass)',
   },
   shipPollIntervalMs: { label: 'Ship poll interval', kind: 'int', unit: 'ms' },
   shipMaxCiFixAttempts: {
