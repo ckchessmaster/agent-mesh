@@ -347,7 +347,7 @@ function normalizeDelegatedToolPrefix(raw: string | null | undefined): string | 
  * regardless of input ordering.
  */
 export function normalizeToolPolicies(
-  policies: ReadonlyArray<{ name: string; policy: 'read' | 'write' | 'deny' }> | undefined,
+  policies: ReadonlyArray<McpToolPolicyEntry> | undefined,
 ): McpToolPolicyEntry[] {
   if (!policies || policies.length === 0) return [];
   const byName = new Map<string, McpToolPolicyEntry>();

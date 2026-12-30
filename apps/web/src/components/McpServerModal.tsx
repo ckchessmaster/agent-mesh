@@ -754,7 +754,9 @@ export function McpServerModal({
                   <p className="text-[10px] text-[var(--text-muted)]">
                     No per-tool policies yet — every tool is treated as a write (gated). Mark
                     known-safe tools as <span className="font-medium">read</span> to auto-run
-                    them, or <span className="font-medium">deny</span> to block them.
+                    them, <span className="font-medium">always</span> for a standing approval
+                    that auto-runs under both gate modes (Plan Mode still blocks it), or{' '}
+                    <span className="font-medium">deny</span> to block them.
                   </p>
                 ) : (
                   <div className="max-h-44 space-y-1 overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2">
@@ -790,6 +792,7 @@ export function McpServerModal({
                           <option value="read">read</option>
                           <option value="write">write</option>
                           <option value="deny">deny</option>
+                          <option value="always">always</option>
                         </select>
                         <button
                           type="button"

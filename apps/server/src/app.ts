@@ -725,12 +725,14 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       getApprovalTimeoutMs: () =>
         systemSettingsService.getValues().mcpApprovalTimeoutMs,
       applyAlwaysApproval: async (serverId, toolName) => {
-        // "Always approve" persists the tool as `read` in the server's
-        // toolPolicies so subsequent calls auto-run without a gate.
+        // "Always approve" persists the tool with the standing `always`
+        // policy so subsequent calls auto-run under BOTH gate modes. Unlike
+        // `read`, `always` never bypasses Plan Mode's read-only guarantee
+        // (the runner proxy only auto-runs `read` there).
         const server = await mcpServerStore.getById(serverId);
         if (!server) return;
         const nextPolicies = server.toolPolicies.filter((entry) => entry.name !== toolName);
-        nextPolicies.push({ name: toolName, policy: 'read' });
+        nextPolicies.push({ name: toolName, policy: 'always' });
         await mcpServerStore.update(serverId, { toolPolicies: nextPolicies });
       },
     });

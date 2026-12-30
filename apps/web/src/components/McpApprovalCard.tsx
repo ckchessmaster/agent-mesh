@@ -229,9 +229,9 @@ export function McpApprovalCard({ approval, onDecide, now }: McpApprovalCardProp
                         disabled={busy}
                         onClick={() => decide('approve_always')}
                         className="inline-flex items-center gap-1 rounded-lg border border-amber-600/50 bg-amber-500/10 px-2.5 py-1.5 text-[11px] font-medium text-amber-800 transition hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-400"
-                        title="Persists this tool as read-only in the server's tool policies"
+                        title="Saves this tool with a standing always-approve policy in the server's tool policies"
                       >
-                        Confirm: always allow (saved as read)
+                        Confirm: always allow (saved as always-approved)
                       </button>
                     ) : (
                       <button
@@ -239,7 +239,7 @@ export function McpApprovalCard({ approval, onDecide, now }: McpApprovalCardProp
                         disabled={busy}
                         onClick={() => setConfirmAlways(true)}
                         className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
-                        title="Always approve saves this tool as read in the server's tool policies"
+                        title="Always approve saves this tool with a standing always-approve policy in the server's tool policies"
                       >
                         Always approve
                       </button>

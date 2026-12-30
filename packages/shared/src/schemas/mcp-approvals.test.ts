@@ -130,6 +130,7 @@ describe('resolveMcpToolPolicy', () => {
     { name: 'read_file', policy: 'read' as const },
     { name: 'write_file', policy: 'write' as const },
     { name: 'rm_rf', policy: 'deny' as const },
+    { name: 'deploy_prod', policy: 'always' as const },
   ];
 
   it('returns null only when approvalMode is off', () => {
@@ -153,5 +154,15 @@ describe('resolveMcpToolPolicy', () => {
     expect(resolveMcpToolPolicy('gate_all', policies, 'read_file')).toBe('write');
     expect(resolveMcpToolPolicy('gate_all', policies, 'rm_rf')).toBe('deny');
     expect(resolveMcpToolPolicy('gate_all', [], 'anything')).toBe('write');
+  });
+
+  it('treats standing `always` approvals as ungated under both modes', () => {
+    // "Always approve" persists `always` so the tool auto-runs under
+    // gate_writes AND gate_all (this is what makes it meaningful under
+    // gate_all, where plain `read` entries stay gated).
+    expect(resolveMcpToolPolicy('gate_writes', policies, 'deploy_prod')).toBeNull();
+    expect(resolveMcpToolPolicy('gate_all', policies, 'deploy_prod')).toBeNull();
+    // deny still short-circuits ahead of an always approval.
+    expect(resolveMcpToolPolicy('gate_all', policies, 'rm_rf')).toBe('deny');
   });
 });

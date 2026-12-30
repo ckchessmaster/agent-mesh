@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
   RESERVED_MCP_SERVER_NAMES,
   type HarnessType,
+  type McpToolPolicy,
   type TurnMcpServerSpec,
   type TurnSkillCatalogEntry,
 } from '@agentmesh/shared';
@@ -538,7 +539,7 @@ export interface StagedApprovalProxyConfig {
   serverId: string;
   serverName: string;
   approvalMode: 'gate_writes' | 'gate_all';
-  toolPolicies: { name: string; policy: 'read' | 'write' | 'deny' }[];
+  toolPolicies: { name: string; policy: McpToolPolicy }[];
   planMode: boolean;
   allowInPlanMode: boolean;
   upstream: {

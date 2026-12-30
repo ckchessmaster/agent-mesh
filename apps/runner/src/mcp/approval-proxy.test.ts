@@ -175,6 +175,22 @@ describe('parseMcpApprovalProxyConfig', () => {
     expect(config.toolPolicies).toEqual([{ name: 'read_file', policy: 'read' }]);
   });
 
+  it('preserves standing `always` approvals and drops malformed entries', () => {
+    const config = parseMcpApprovalProxyConfig({
+      version: 1,
+      serverId: 'srv-1',
+      serverName: 'gh',
+      approvalMode: 'gate_all',
+      toolPolicies: [
+        { name: 'deploy_prod', policy: 'always' },
+        { name: '', policy: 'read' },
+        { name: 'bogus', policy: 'sometimes' },
+      ],
+      upstream: { transport: 'stdio', command: 'npx' },
+    });
+    expect(config.toolPolicies).toEqual([{ name: 'deploy_prod', policy: 'always' }]);
+  });
+
   it('rejects invalid modes, missing commands, and bad remotes', () => {
     expect(() =>
       parseMcpApprovalProxyConfig({
@@ -372,6 +388,34 @@ describe('McpApprovalProxy gating', () => {
 
     expect(approvalApi.created).toHaveLength(0);
     expect(upstream.calls).toEqual([{ name: 'read_file', args: { path: '/tmp/f' } }]);
+  });
+
+  it('auto-runs `always`-approved tools under gate_all without an approval card', async () => {
+    const { proxy, upstream, approvalApi } = makeProxy(
+      baseConfig({
+        approvalMode: 'gate_all',
+        toolPolicies: [{ name: 'deploy_prod', policy: 'always' }],
+      }),
+    );
+    const result = await proxy.callTool('deploy_prod', { env: 'prod' });
+    expect(result.isError).toBeUndefined();
+    expect(upstream.calls).toEqual([{ name: 'deploy_prod', args: { env: 'prod' } }]);
+    expect(approvalApi.created).toHaveLength(0);
+  });
+
+  it('blocks `always`-approved tools in Plan Mode (standing approvals never bypass read-only)', async () => {
+    const { proxy, upstream, approvalApi } = makeProxy(
+      baseConfig({
+        planMode: true,
+        allowInPlanMode: true,
+        approvalMode: 'gate_all',
+        toolPolicies: [{ name: 'deploy_prod', policy: 'always' }],
+      }),
+    );
+    const result = await proxy.callTool('deploy_prod', {});
+    expectToolError(result, /Plan Mode is read-only/i);
+    expect(upstream.calls).toHaveLength(0);
+    expect(approvalApi.created).toHaveLength(0);
   });
 
   it('Plan Mode blocks everything when the server did not opt in', async () => {

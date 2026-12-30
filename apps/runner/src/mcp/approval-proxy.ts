@@ -3,6 +3,7 @@ import type { Readable, Writable } from 'node:stream';
 import type { ChildProcess } from 'node:child_process';
 import {
   canonicalizeMcpArgsJson,
+  McpToolPolicyEntrySchema,
   resolveMcpToolPolicy,
   type McpApprovalMode,
   type McpToolPolicyEntry,
@@ -93,7 +94,6 @@ export function parseMcpApprovalProxyCliArgs(
 }
 
 const APPROVAL_MODES: readonly McpApprovalMode[] = ['off', 'gate_writes', 'gate_all'];
-const TOOL_POLICIES: readonly string[] = ['read', 'write', 'deny'];
 
 /** Validates + normalizes a parsed proxy config file. Throws on invalid input. */
 export function parseMcpApprovalProxyConfig(raw: unknown): McpApprovalProxyConfig {
@@ -110,15 +110,15 @@ export function parseMcpApprovalProxyConfig(raw: unknown): McpApprovalProxyConfi
   if (typeof approvalMode !== 'string' || !APPROVAL_MODES.includes(approvalMode as McpApprovalMode)) {
     throw new Error(`MCP approval proxy config has an invalid approvalMode: ${String(approvalMode)}`);
   }
+  // Validate each entry against the shared schema so policy vocabularies
+  // (read/write/deny/always) can never drift between the staged config and
+  // the proxy.
   const toolPoliciesRaw = Array.isArray(record.toolPolicies) ? record.toolPolicies : [];
   const toolPolicies: McpToolPolicyEntry[] = [];
   for (const entry of toolPoliciesRaw) {
-    if (!entry || typeof entry !== 'object') continue;
-    const e = entry as Record<string, unknown>;
-    const name = typeof e.name === 'string' ? e.name.trim() : '';
-    const policy = typeof e.policy === 'string' ? e.policy : '';
-    if (name && TOOL_POLICIES.includes(policy)) {
-      toolPolicies.push({ name, policy: policy as McpToolPolicyEntry['policy'] });
+    const parsed = McpToolPolicyEntrySchema.safeParse(entry);
+    if (parsed.success) {
+      toolPolicies.push(parsed.data);
     }
   }
   const upstreamRaw = record.upstream;
