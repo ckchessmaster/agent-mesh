@@ -14,8 +14,20 @@ import { z } from 'zod';
 export const McpApprovalModeSchema = z.enum(['off', 'gate_writes', 'gate_all']);
 export type McpApprovalMode = z.infer<typeof McpApprovalModeSchema>;
 
-/** Per-tool classification within a gated server. */
-export const McpToolPolicySchema = z.enum(['read', 'write', 'deny']);
+/**
+ * Per-tool classification within a gated server.
+ *
+ * - `read`: the tool is read-only; auto-runs under `gate_writes` (and is the
+ *   only policy that auto-runs in read-only Plan Mode).
+ * - `write`: the tool may mutate; gated under both approval modes.
+ * - `deny`: the tool is hidden from `tools/list` and always blocked.
+ * - `always`: the user gave a standing approval ("Always approve" on an
+ *   approval card). Auto-runs under BOTH `gate_writes` and `gate_all`, but is
+ *   NOT a read-only classification: Plan Mode still blocks it. Keeping this
+ *   distinct from `read` is what makes "Always approve" meaningful under
+ *   `gate_all` without silently bypassing Plan Mode's read-only guarantee.
+ */
+export const McpToolPolicySchema = z.enum(['read', 'write', 'deny', 'always']);
 export type McpToolPolicy = z.infer<typeof McpToolPolicySchema>;
 
 export const MCP_TOOL_POLICY_MAX_ENTRIES = 500;
@@ -205,13 +217,18 @@ export const ListMcpApprovalsQuerySchema = z.object({
 
 /**
  * Resolves the effective policy for a tool call under a gating mode.
- * Returns `null` when the call needs no approval (`read` under gate_writes,
- * or approvalMode `off`).
+ * Returns `null` when the call needs no approval (`read`/`always` under
+ * gate_writes, `always` under gate_all, or approvalMode `off`).
  *
- * - `gate_writes`: explicit `read` auto-runs; `write`/`deny`/unclassified
- *   follow the explicit policy (unclassified fails closed to `write`).
- * - `gate_all`: every tool requires approval unless explicitly `deny` —
- *   even tools classified `read` (the mode means "gate everything").
+ * - `gate_writes`: explicit `read` and standing `always` approvals auto-run;
+ *   `write`/`deny`/unclassified follow the explicit policy (unclassified
+ *   fails closed to `write`).
+ * - `gate_all`: every tool requires approval unless explicitly `deny` or
+ *   carrying a standing `always` approval — even tools classified `read`
+ *   (the mode means "gate everything the user has not explicitly approved").
+ *
+ * Plan Mode read-only enforcement happens in the runner approval proxy, which
+ * only auto-runs `read` there; `always` approvals never bypass Plan Mode.
  */
 export function resolveMcpToolPolicy(
   approvalMode: McpApprovalMode,
@@ -224,6 +241,11 @@ export function resolveMcpToolPolicy(
   const explicit = toolPolicies.find((entry) => entry.name === toolName);
   if (explicit?.policy === 'deny') {
     return 'deny';
+  }
+  // Standing user approval: auto-runs under both gating modes. Plan Mode
+  // still blocks it because the proxy only auto-runs `read` there.
+  if (explicit?.policy === 'always') {
+    return null;
   }
   if (approvalMode === 'gate_all') {
     return MCP_GATE_UNCLASSIFIED_POLICY;
