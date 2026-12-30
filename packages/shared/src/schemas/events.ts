@@ -169,6 +169,38 @@ export const SessionNoticeEventSchema = BaseTurnEventSchema.extend({
   detail: z.string().optional(),
 });
 
+/**
+ * Emitted when the runner's MCP approval proxy pauses a gated tool call and
+ * the server persists a pending approval request. `redactedArgs` never
+ * contains secret values (masked server-side before broadcast).
+ */
+export const McpApprovalRequestedEventSchema = BaseTurnEventSchema.extend({
+  type: z.literal('mcp_approval_requested'),
+  requestId: z.string().min(1),
+  serverId: z.string().min(1),
+  serverName: z.string().min(1),
+  toolName: z.string().min(1),
+  /** SHA-256 (hex) over canonicalized tool arguments. */
+  argsHash: z.string().min(1),
+  redactedArgs: z.unknown().nullable().optional(),
+  /** Approval wait budget; the request fails closed after this deadline. */
+  expiresAt: z.string().datetime(),
+});
+
+/** Emitted when a pending MCP approval request reaches a terminal state. */
+export const McpApprovalResolvedEventSchema = BaseTurnEventSchema.extend({
+  type: z.literal('mcp_approval_resolved'),
+  requestId: z.string().min(1),
+  serverName: z.string().min(1),
+  toolName: z.string().min(1),
+  status: z.enum(['approved', 'denied', 'expired', 'cancelled']),
+  decision: z
+    .enum(['approve_once', 'approve_session', 'approve_always', 'deny'])
+    .nullable()
+    .optional(),
+  reason: z.string().nullable().optional(),
+});
+
 export const RunnerTurnEventSchema = z.discriminatedUnion('type', [
   TurnStartedEventSchema,
   AssistantDeltaEventSchema,
@@ -185,6 +217,8 @@ export const RunnerTurnEventSchema = z.discriminatedUnion('type', [
   TurnCancelledEventSchema,
   ShipUpdatedEventSchema,
   SessionNoticeEventSchema,
+  McpApprovalRequestedEventSchema,
+  McpApprovalResolvedEventSchema,
 ]);
 
 export type RunnerTurnEvent = z.infer<typeof RunnerTurnEventSchema>;

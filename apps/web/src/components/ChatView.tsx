@@ -37,7 +37,12 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { MessageDto, RepoDto, SessionArtifactDto, SessionDto } from '../api/types';
-import type { LiveNotice, LiveStreamState } from '../hooks/streamReducer';
+import type {
+  LiveMcpApproval,
+  LiveNotice,
+  LiveStreamState,
+} from '../hooks/streamReducer';
+import { McpApprovalCard } from './McpApprovalCard';
 import {
   consolidateToolEvents,
   groupActivityForDisplay,
@@ -72,6 +77,12 @@ export interface ChatViewProps {
   onSelectSession?: (sessionId: string) => void;
   onOpenNewSession: () => void;
   onOpenNewRepo: () => void;
+  /** Records a user decision on a pending MCP tool-call approval card. */
+  onDecideMcpApproval?: (
+    requestId: string,
+    decision: import('@agentmesh/shared').McpApprovalDecision,
+    reason?: string,
+  ) => Promise<void>;
 }
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -818,6 +829,7 @@ export function ChatView({
   onSelectSession,
   onOpenNewSession,
   onOpenNewRepo,
+  onDecideMcpApproval,
 }: ChatViewProps) {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
@@ -901,7 +913,8 @@ export function ChatView({
 
   type TimelineEntry =
     | { kind: 'message'; id: string; sortMs: number; order: number; message: MessageDto }
-    | { kind: 'notice'; id: string; sortMs: number; order: number; notice: LiveNotice };
+    | { kind: 'notice'; id: string; sortMs: number; order: number; notice: LiveNotice }
+    | { kind: 'approval'; id: string; sortMs: number; order: number; approval: LiveMcpApproval };
 
   const timelineEntries = useMemo<TimelineEntry[]>(() => {
     const unpersistedNotices = streamState.notices.filter(
@@ -922,8 +935,15 @@ export function ChatView({
         order: messages.length + idx,
         notice,
       })),
+      ...streamState.mcpApprovals.map((approval, idx) => ({
+        kind: 'approval' as const,
+        id: `live-approval-${approval.requestId}`,
+        sortMs: Date.parse(approval.timestamp) || 0,
+        order: messages.length + unpersistedNotices.length + idx,
+        approval,
+      })),
     ].sort((a, b) => (a.sortMs !== b.sortMs ? a.sortMs - b.sortMs : a.order - b.order));
-  }, [messages, persistedNoticeSummaries, streamState.notices]);
+  }, [messages, persistedNoticeSummaries, streamState.notices, streamState.mcpApprovals]);
 
   const { screenshotsByMessageId, liveScreenshots } = useMemo(() => {
     const assistantMessages = messages
@@ -1101,6 +1121,16 @@ export function ChatView({
         {timelineEntries.map((entry) => {
           if (entry.kind === 'notice') {
             return <NoticePill key={entry.id} notice={entry.notice} />;
+          }
+
+          if (entry.kind === 'approval') {
+            return (
+              <McpApprovalCard
+                key={entry.id}
+                approval={entry.approval}
+                {...(onDecideMcpApproval ? { onDecide: onDecideMcpApproval } : {})}
+              />
+            );
           }
 
           const msg = entry.message;

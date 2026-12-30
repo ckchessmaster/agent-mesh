@@ -43,9 +43,14 @@ import type {
   MemoryCategory,
   MemoryScope,
   MemorySource,
+  McpApprovalDecision,
+  McpApprovalMode,
+  McpApprovalOutcome,
+  McpApprovalStatus,
   McpKeyScope,
   McpServerEntryKind,
   McpServerScope,
+  McpToolPolicyEntry,
   McpTransport,
   MessageActivityItem,
   MessageRole,
@@ -303,6 +308,11 @@ export const mcpServers = pgTable(
     url: text('url'),
     enabled: boolean('enabled').notNull().default(true),
     allowInPlanMode: boolean('allow_in_plan_mode').notNull().default(false),
+    approvalMode: text('approval_mode').$type<McpApprovalMode>().notNull().default('off'),
+    toolPolicies: jsonb('tool_policies')
+      .$type<McpToolPolicyEntry[]>()
+      .notNull()
+      .default([]),
     allowDelegation: boolean('allow_delegation').notNull().default(false),
     delegatedAllowedTools: jsonb('delegated_allowed_tools')
       .$type<DelegatedAllowedTool[]>()
@@ -344,6 +354,64 @@ export const mcpServerEntries = pgTable(
       table.serverId,
       table.kind,
       table.key,
+    ),
+  ],
+);
+
+/**
+ * Human-in-the-loop approval requests raised by the runner's MCP approval
+ * proxy when a gated MCP tool call needs user confirmation. `redactedArgs`
+ * never contains secret values; `argsHash` binds the decision to the exact
+ * canonicalized arguments.
+ */
+export const mcpApprovalRequests = pgTable(
+  'mcp_approval_requests',
+  {
+    id: text('id').primaryKey(),
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    turnId: text('turn_id').notNull(),
+    serverId: text('server_id').notNull(),
+    serverName: text('server_name').notNull(),
+    toolName: text('tool_name').notNull(),
+    argsHash: text('args_hash').notNull(),
+    redactedArgs: jsonb('redacted_args'),
+    status: text('status').$type<McpApprovalStatus>().notNull().default('pending'),
+    decision: text('decision').$type<McpApprovalDecision>(),
+    reason: text('reason'),
+    outcome: text('outcome').$type<McpApprovalOutcome>(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    decidedAt: timestamp('decided_at', { withTimezone: true }),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  },
+  (table) => [
+    index('idx_mcp_approval_requests_session_id').on(table.sessionId),
+    index('idx_mcp_approval_requests_status').on(table.status),
+    index('idx_mcp_approval_requests_server_id').on(table.serverId),
+  ],
+);
+
+/**
+ * Session-scoped grants created by "Approve for this session": subsequent
+ * calls to the same tool on the same server auto-approve for this session.
+ */
+export const mcpApprovalGrants = pgTable(
+  'mcp_approval_grants',
+  {
+    id: text('id').primaryKey(),
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    serverId: text('server_id').notNull(),
+    toolName: text('tool_name').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('uq_mcp_approval_grants_session_server_tool').on(
+      table.sessionId,
+      table.serverId,
+      table.toolName,
     ),
   ],
 );
@@ -959,6 +1027,8 @@ export const schema = {
   projectEnvVars,
   mcpServers,
   mcpServerEntries,
+  mcpApprovalRequests,
+  mcpApprovalGrants,
   cliCompanions,
   providerAccounts,
   routingPolicies,
@@ -994,6 +1064,10 @@ export type McpServerRow = typeof mcpServers.$inferSelect;
 export type NewMcpServerRow = typeof mcpServers.$inferInsert;
 export type McpServerEntryRow = typeof mcpServerEntries.$inferSelect;
 export type NewMcpServerEntryRow = typeof mcpServerEntries.$inferInsert;
+export type McpApprovalRequestRow = typeof mcpApprovalRequests.$inferSelect;
+export type NewMcpApprovalRequestRow = typeof mcpApprovalRequests.$inferInsert;
+export type McpApprovalGrantRow = typeof mcpApprovalGrants.$inferSelect;
+export type NewMcpApprovalGrantRow = typeof mcpApprovalGrants.$inferInsert;
 export type CliCompanionRow = typeof cliCompanions.$inferSelect;
 export type NewCliCompanionRow = typeof cliCompanions.$inferInsert;
 export type ProviderAccountRow = typeof providerAccounts.$inferSelect;

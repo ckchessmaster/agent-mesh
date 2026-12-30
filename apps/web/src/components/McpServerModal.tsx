@@ -5,7 +5,10 @@ import {
   type DelegatedAllowedTool,
   type DelegatedToolAccess,
   type DiscoveredMcpServerTool,
+  type McpApprovalMode,
   type McpServerEntryDto,
+  type McpToolPolicy,
+  type McpToolPolicyEntry,
   type McpTransport,
 } from '@agentmesh/shared';
 import { AlertTriangle, Eye, EyeOff, Loader2, Plus, Puzzle, Search, Trash2, X } from 'lucide-react';
@@ -33,6 +36,13 @@ interface EntryRow {
   storedSecret: boolean;
 }
 
+interface ToolPolicyRow {
+  /** Local-only stable row id so editing a name doesn't remount the input. */
+  rowId: string;
+  name: string;
+  policy: McpToolPolicy;
+}
+
 interface ServerFormState {
   scope: 'global' | 'project';
   projectId: string;
@@ -44,6 +54,8 @@ interface ServerFormState {
   url: string;
   enabled: boolean;
   allowInPlanMode: boolean;
+  approvalMode: McpApprovalMode;
+  toolPolicies: ToolPolicyRow[];
   allowDelegation: boolean;
   delegatedToolPrefix: string;
   delegatedAllowedTools: DelegatedAllowedTool[];
@@ -88,6 +100,12 @@ function buildInitialState(
       url: editing.url ?? '',
       enabled: editing.enabled,
       allowInPlanMode: editing.allowInPlanMode,
+      approvalMode: editing.approvalMode ?? 'off',
+      toolPolicies: (editing.toolPolicies ?? []).map((t) => ({
+        rowId: nextRowId(),
+        name: t.name,
+        policy: t.policy,
+      })),
       allowDelegation: editing.allowDelegation ?? false,
       delegatedToolPrefix: editing.delegatedToolPrefix ?? '',
       delegatedAllowedTools: (editing.delegatedAllowedTools ?? []).map((t) => ({ ...t })),
@@ -107,6 +125,8 @@ function buildInitialState(
     url: '',
     enabled: true,
     allowInPlanMode: false,
+    approvalMode: 'off',
+    toolPolicies: [],
     allowDelegation: false,
     delegatedToolPrefix: '',
     delegatedAllowedTools: [],
@@ -327,6 +347,10 @@ export function McpServerModal({
           url: isRemote ? form.url.trim() : null,
           enabled: form.enabled,
           allowInPlanMode: form.allowInPlanMode,
+          approvalMode: form.approvalMode,
+          toolPolicies: form.toolPolicies
+            .filter((t) => t.name.trim())
+            .map(({ name, policy }) => ({ name, policy })),
           ...(isStreamableHttp
             ? {
                 allowDelegation: form.allowDelegation,
@@ -358,6 +382,10 @@ export function McpServerModal({
             }),
         enabled: form.enabled,
         allowInPlanMode: form.allowInPlanMode,
+        approvalMode: form.approvalMode,
+        toolPolicies: form.toolPolicies
+          .filter((t) => t.name.trim())
+          .map(({ name, policy }) => ({ name, policy })),
         ...(isStreamableHttp
           ? {
               allowDelegation: form.allowDelegation,
@@ -686,6 +714,119 @@ export function McpServerModal({
             <span className="text-[10px] text-[var(--text-muted)]">
               Plan Mode is read-only; off by default so executing servers stay out of planning turns.
             </span>
+          </div>
+
+          <div className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium text-[var(--text-primary)]">
+                Approval gates (agent turns)
+              </span>
+              <label className="flex items-center gap-2">
+                <span className="text-[11px] text-[var(--text-secondary)]">Mode</span>
+                <select
+                  value={form.approvalMode}
+                  onChange={(e) => patch({ approvalMode: e.target.value as McpApprovalMode })}
+                  className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
+                  aria-label="Approval mode"
+                >
+                  <option value="off">Off (no gating)</option>
+                  <option value="gate_writes">Gate writes</option>
+                  <option value="gate_all">Gate all tools</option>
+                </select>
+              </label>
+            </div>
+            <p className="text-[10px] text-[var(--text-muted)]">
+              {form.approvalMode === 'off'
+                ? 'Tool calls run immediately. Choose "Gate writes" to pause mutating (or unclassified) calls for your approval in the session chat.'
+                : form.approvalMode === 'gate_all'
+                  ? 'Every tool call pauses for your approval in the session chat (except tools marked deny). Unclassified tools fail closed.'
+                  : 'Read tools run immediately; write and unclassified tools pause for your approval. Deny-listed tools are hidden and blocked.'}
+            </p>
+
+            {form.approvalMode !== 'off' && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                    Tool policies
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      patch({
+                        toolPolicies: [
+                          ...form.toolPolicies,
+                          { rowId: nextRowId(), name: '', policy: 'write' as McpToolPolicy },
+                        ],
+                      })
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+                  >
+                    <Plus className="h-3 w-3" />
+                    Add tool
+                  </button>
+                </div>
+                {form.toolPolicies.length === 0 ? (
+                  <p className="text-[10px] text-[var(--text-muted)]">
+                    No per-tool policies yet — every tool is treated as a write (gated). Mark
+                    known-safe tools as <span className="font-medium">read</span> to auto-run
+                    them, <span className="font-medium">always</span> for a standing approval
+                    that auto-runs under both gate modes (Plan Mode still blocks it), or{' '}
+                    <span className="font-medium">deny</span> to block them.
+                  </p>
+                ) : (
+                  <div className="max-h-44 space-y-1 overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2">
+                    {form.toolPolicies.map((entry, idx) => (
+                      <div key={entry.rowId} className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={entry.name}
+                          onChange={(e) =>
+                            patch({
+                              toolPolicies: form.toolPolicies.map((t, i) =>
+                                i === idx ? { ...t, name: e.target.value } : t,
+                              ),
+                            })
+                          }
+                          placeholder="tool name"
+                          className="min-w-0 flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 font-mono text-[11px] text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
+                        />
+                        <select
+                          value={entry.policy}
+                          onChange={(e) =>
+                            patch({
+                              toolPolicies: form.toolPolicies.map((t, i) =>
+                                i === idx
+                                  ? { ...t, policy: e.target.value as McpToolPolicy }
+                                  : t,
+                              ),
+                            })
+                          }
+                          className="shrink-0 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-1.5 py-1 text-[11px] font-medium text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
+                          aria-label={`Policy for ${entry.name || `tool ${idx + 1}`}`}
+                        >
+                          <option value="read">read</option>
+                          <option value="write">write</option>
+                          <option value="deny">deny</option>
+                          <option value="always">always</option>
+                        </select>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            patch({
+                              toolPolicies: form.toolPolicies.filter((_, i) => i !== idx),
+                            })
+                          }
+                          className="shrink-0 rounded-lg p-1 text-[var(--text-muted)] hover:bg-rose-500/10 hover:text-rose-600"
+                          aria-label="Remove tool policy"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3">

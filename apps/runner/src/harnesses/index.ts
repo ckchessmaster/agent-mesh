@@ -784,6 +784,21 @@ export class HarnessTurnExecutor implements TurnExecutor {
 
     const customMcpServers = req.mcpServers ?? null;
     const hasCustomMcpServers = Boolean(customMcpServers && customMcpServers.length > 0);
+    // Approval-gate context for user-configured MCP servers with
+    // `approvalMode !== 'off'`: the runner's built-in stdio proxy raises
+    // approval requests against the server API using the scoped per-turn
+    // token. Without credentials the proxy fails closed (gated calls denied).
+    const gatedMcpServers = (customMcpServers ?? []).filter(
+      (spec) => (spec.approvalMode ?? 'off') !== 'off',
+    );
+    const approvalGateApiBaseUrl =
+      memoryContext?.apiBaseUrl?.trim() || memoryApiBaseUrlFromServerUrl(this.serverWsUrl) || '';
+    const approvalGateContext =
+      gatedMcpServers.length > 0 && approvalGateApiBaseUrl && memoryContext?.turnToken
+        ? { apiBaseUrl: approvalGateApiBaseUrl, turnToken: memoryContext.turnToken }
+        : gatedMcpServers.length > 0
+          ? { apiBaseUrl: approvalGateApiBaseUrl, turnToken: '' }
+          : null;
     const mcpConfig: StagedMcpConfig | undefined =
       computerUseEnabled || memoryServerSpec || hasAutoTriggerSkills || hasCustomMcpServers
         ? await stageMcpConfigForTurn({
@@ -801,6 +816,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
             memoryServer: memoryServerSpec,
             skillCatalog: hasAutoTriggerSkills ? skillCatalog : null,
             customServers: customMcpServers,
+            approvalGateContext,
           })
         : undefined;
 

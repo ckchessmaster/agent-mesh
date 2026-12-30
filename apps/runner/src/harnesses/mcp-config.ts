@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
   RESERVED_MCP_SERVER_NAMES,
   type HarnessType,
+  type McpToolPolicy,
   type TurnMcpServerSpec,
   type TurnSkillCatalogEntry,
 } from '@agentmesh/shared';
@@ -266,6 +267,26 @@ export function resolveMemoryMcpCommand(
 export function resolveSkillsMcpCommand(
   options: ResolveMemoryMcpCommandOptions = {},
 ): McpServerSpec {
+  return resolveBuiltInMcpCommand('--skills-mcp-server', options);
+}
+
+/**
+ * Resolves the command + args to launch the built-in MCP approval proxy
+ * (`--mcp-approval-proxy`) in both compiled standalone executables and
+ * Node/tsx source runs. The proxy receives only `--config-file <path>`; the
+ * per-turn 0600 config file holds the decrypted upstream spec + scoped turn
+ * credentials, so secrets never appear in the harness process argv.
+ */
+export function resolveMcpApprovalProxyCommand(
+  options: ResolveMemoryMcpCommandOptions = {},
+): McpServerSpec {
+  return resolveBuiltInMcpCommand('--mcp-approval-proxy', options);
+}
+
+function resolveBuiltInMcpCommand(
+  flag: string,
+  options: ResolveMemoryMcpCommandOptions = {},
+): McpServerSpec {
   const execPath = options.execPath ?? process.execPath;
   const argv1 = options.argv1 ?? process.argv[1];
   const isSea = options.isSea ?? detectIsSea();
@@ -275,7 +296,7 @@ export function resolveSkillsMcpCommand(
     baseName.startsWith('agentmesh-runner') ||
     Boolean(argv1 && (argv1.includes('$bunfs') || argv1.includes('~BUN')));
 
-  const mcpFlags = ['--skills-mcp-server'];
+  const mcpFlags = [flag];
 
   if (isCompiledRunnerBinary || !argv1) {
     return { command: execPath, args: mcpFlags };
@@ -480,9 +501,18 @@ export interface StageMcpConfigOptions extends BuildComputerUseMcpServersOptions
    * Optional resolved user-configured MCP servers for this turn (global +
    * project scope, already Plan Mode filtered and decrypted server-side).
    * Merged into the staged server map without ever overriding built-in or
-   * reserved names.
+   * reserved names. Servers with `approvalMode !== 'off'` are staged behind
+   * the built-in approval proxy instead of their raw spec.
    */
   customServers?: readonly TurnMcpServerSpec[] | null;
+  /**
+   * Server API base URL + scoped per-turn HMAC token used by the approval
+   * proxy to raise/resolve approval requests. When absent, gated servers
+   * fail closed (all gated calls are denied by the proxy).
+   */
+  approvalGateContext?: { apiBaseUrl: string; turnToken: string } | null;
+  /** Override for the approval proxy command resolution (tests). */
+  approvalProxyCommand?: McpServerSpec | null;
 }
 
 const RESERVED_MCP_NAME_SET = new Set<string>(RESERVED_MCP_SERVER_NAMES);
@@ -500,6 +530,96 @@ export function turnMcpServerSpecToMcpServerSpec(spec: TurnMcpServerSpec): McpSe
     url: spec.url ?? undefined,
     transport: spec.transport === 'sse' ? 'sse' : 'http',
     ...(spec.headers && Object.keys(spec.headers).length > 0 ? { headers: spec.headers } : {}),
+  };
+}
+
+/** Shape of the per-turn 0600 config file read by `--mcp-approval-proxy`. */
+export interface StagedApprovalProxyConfig {
+  version: 1;
+  serverId: string;
+  serverName: string;
+  approvalMode: 'gate_writes' | 'gate_all';
+  toolPolicies: { name: string; policy: McpToolPolicy }[];
+  planMode: boolean;
+  allowInPlanMode: boolean;
+  upstream: {
+    transport: 'stdio' | 'http' | 'sse';
+    command?: string;
+    args?: string[];
+    env?: Record<string, string>;
+    url?: string;
+    headers?: Record<string, string>;
+  };
+  apiBaseUrl: string;
+  turnToken: string;
+  sessionId: string;
+  turnId: string;
+}
+
+/**
+ * Stages the per-turn 0600 config file for the built-in MCP approval proxy
+ * and returns the proxy launch spec the harness will see. The config file
+ * carries the decrypted upstream spec + scoped turn credentials; it is
+ * deleted by `stageMcpConfigForTurn().cleanup()` and never echoed to the
+ * harness or the browser.
+ */
+async function stageApprovalProxySpec(
+  opts: StageMcpConfigOptions,
+  custom: TurnMcpServerSpec,
+  name: string,
+  approvalMode: 'gate_writes' | 'gate_all',
+  staging: { mcpRootDir: string; filePrefix: string; createdFiles: string[] },
+): Promise<McpServerSpec> {
+  const gate = opts.approvalGateContext ?? null;
+  const upstream: StagedApprovalProxyConfig['upstream'] =
+    custom.transport === 'stdio'
+      ? {
+          transport: 'stdio',
+          command: custom.command ?? undefined,
+          args: custom.args ?? [],
+          ...(custom.env && Object.keys(custom.env).length > 0 ? { env: custom.env } : {}),
+        }
+      : {
+          transport: custom.transport === 'sse' ? 'sse' : 'http',
+          url: custom.url ?? undefined,
+          ...(custom.headers && Object.keys(custom.headers).length > 0
+            ? { headers: custom.headers }
+            : {}),
+        };
+
+  const config: StagedApprovalProxyConfig = {
+    version: 1,
+    serverId: custom.serverId ?? name,
+    serverName: name,
+    approvalMode,
+    toolPolicies: (custom.toolPolicies ?? []).map((entry) => ({
+      name: entry.name,
+      policy: entry.policy,
+    })),
+    planMode: custom.planMode === true,
+    allowInPlanMode: custom.allowInPlanMode === true,
+    upstream,
+    // Empty credentials => the proxy fails closed (denies gated calls).
+    apiBaseUrl: gate?.apiBaseUrl?.trim() ?? '',
+    turnToken: gate?.turnToken?.trim() ?? '',
+    sessionId: opts.sessionId,
+    turnId: opts.turnId,
+  };
+
+  const configPath = path.join(
+    staging.mcpRootDir,
+    `${staging.filePrefix}-approval-${sanitizeProfileSegment(name)}.json`,
+  );
+  await fs.writeFile(configPath, JSON.stringify(config, null, 2), {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+  staging.createdFiles.push(configPath);
+
+  const baseSpec = opts.approvalProxyCommand ?? resolveMcpApprovalProxyCommand();
+  return {
+    ...baseSpec,
+    args: [...(baseSpec.args ?? []), '--config-file', configPath],
   };
 }
 
@@ -663,21 +783,45 @@ export async function stageMcpConfigForTurn(
     servers['agentmesh-memory'] = opts.memoryServer;
   }
 
+  const skillCatalog = opts.skillCatalog ?? [];
+  const hasSkills = skillCatalog.length > 0;
+
+  if (browserProfileDir) {
+    await fs.mkdir(browserProfileDir, { recursive: true });
+  }
+
+  const mcpRootDir = path.join(opts.stateRoot, 'mcp');
+  await fs.mkdir(mcpRootDir, { recursive: true });
+  const filePrefix = `${sanitizeProfileSegment(opts.sessionId)}-${sanitizeProfileSegment(opts.turnId)}`;
+
+  const createdFiles: string[] = [];
+  const createdDirsToPruneIfEmpty: string[] = [];
+
   // Merge user-configured custom MCP servers. Reserved built-in names and any
   // already-staged server (playwright, agentmesh-desktop, agentmesh-memory,
   // agentmesh-skills) always win; user configs can never shadow them.
+  // Servers with `approvalMode !== 'off'` are staged behind the built-in
+  // approval proxy: the harness receives only the runner executable + a
+  // per-turn 0600 `--config-file` path, never the upstream spec or secrets,
+  // so Autopilot permission-bypass flags cannot skip the gate.
   const customServerMeta: { name: string; allowInPlanMode: boolean }[] = [];
   for (const custom of opts.customServers ?? []) {
     const name = custom.name?.trim();
     if (!name || RESERVED_MCP_NAME_SET.has(name)) continue;
     if (Object.prototype.hasOwnProperty.call(servers, name)) continue;
     if (!custom.command && !custom.url) continue;
-    servers[name] = turnMcpServerSpecToMcpServerSpec(custom);
+    const approvalMode = custom.approvalMode ?? 'off';
+    if (approvalMode !== 'off') {
+      servers[name] = await stageApprovalProxySpec(opts, custom, name, approvalMode, {
+        mcpRootDir,
+        filePrefix,
+        createdFiles,
+      });
+    } else {
+      servers[name] = turnMcpServerSpecToMcpServerSpec(custom);
+    }
     customServerMeta.push({ name, allowInPlanMode: custom.allowInPlanMode === true });
   }
-
-  const skillCatalog = opts.skillCatalog ?? [];
-  const hasSkills = skillCatalog.length > 0;
 
   if (Object.keys(servers).length === 0 && !hasSkills) {
     return {
@@ -693,17 +837,6 @@ export async function stageMcpConfigForTurn(
       cleanup: async () => {},
     };
   }
-
-  if (browserProfileDir) {
-    await fs.mkdir(browserProfileDir, { recursive: true });
-  }
-
-  const mcpRootDir = path.join(opts.stateRoot, 'mcp');
-  await fs.mkdir(mcpRootDir, { recursive: true });
-  const filePrefix = `${sanitizeProfileSegment(opts.sessionId)}-${sanitizeProfileSegment(opts.turnId)}`;
-
-  const createdFiles: string[] = [];
-  const createdDirsToPruneIfEmpty: string[] = [];
 
   let skillsFilePath: string | null = null;
   if (hasSkills) {

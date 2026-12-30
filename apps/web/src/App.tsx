@@ -1825,6 +1825,14 @@ function WorkspaceShell() {
                 onOpenNewRepo={() =>
                   setRepoModalState({ open: true, repo: null, linkToProjectId: null })
                 }
+                onDecideMcpApproval={async (requestId, decision, reason) => {
+                  // The SSE `mcp_approval_resolved` event updates the card;
+                  // this call only records the decision server-side.
+                  await apiClient.decideMcpApproval(requestId, {
+                    decision,
+                    ...(reason ? { reason } : {}),
+                  });
+                }}
               />
 
               <Composer

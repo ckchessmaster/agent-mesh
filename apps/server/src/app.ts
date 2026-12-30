@@ -179,6 +179,16 @@ import {
   type McpServerStore,
 } from './mcp/mcp-server-store.js';
 import { registerMcpServerRoutes } from './routes/mcp-servers.js';
+import {
+  DrizzleMcpApprovalStore,
+  InMemoryMcpApprovalStore,
+  type McpApprovalStore,
+} from './mcp/mcp-approval-store.js';
+import { McpApprovalService } from './mcp/mcp-approval-service.js';
+import {
+  RUNNER_MCP_APPROVALS_PUBLIC_PATH,
+  registerMcpApprovalRoutes,
+} from './routes/mcp-approvals.js';
 import { DelegatedMcpClient } from './mcp/delegated-mcp-client.js';
 import {
   DrizzleMcpKeyStore,
@@ -299,6 +309,8 @@ export interface AppDependencies {
   customSkillStore?: CustomSkillStore;
   skillPackageStore?: SkillPackageStore;
   mcpServerStore?: McpServerStore;
+  mcpApprovalStore?: McpApprovalStore;
+  mcpApprovalService?: McpApprovalService;
   memoryStore?: MemoryStore;
   benchmarkStore?: BenchmarkStore;
   benchmarkEventBus?: BenchmarkEventBus;
@@ -487,6 +499,9 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
         publicPathPrefixes: [
           ...(deps.authOptions?.publicPathPrefixes ?? DEFAULT_PUBLIC_PATHS),
           RUNNER_MEMORY_PUBLIC_PATH,
+          // Runner MCP approval-gate routes: guarded by the scoped HMAC turn
+          // token issued per dispatch_turn.
+          RUNNER_MCP_APPROVALS_PUBLIC_PATH,
           // Inbound MCP endpoint: bypasses the global hook; the /mcp route
           // plugin authenticates against `amm_...` MCP keys or dedicated MCP OAuth JWTs.
           MCP_ENDPOINT_PATH,
@@ -694,6 +709,34 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       ? new DrizzleMcpServerStore(deps.db, config.masterEncryptionKey)
       : new InMemoryMcpServerStore(config.masterEncryptionKey));
 
+  const mcpApprovalStore: McpApprovalStore =
+    deps.mcpApprovalStore ??
+    (deps.db
+      ? new DrizzleMcpApprovalStore(deps.db)
+      : new InMemoryMcpApprovalStore());
+
+  const mcpApprovalService =
+    deps.mcpApprovalService ??
+    new McpApprovalService({
+      store: mcpApprovalStore,
+      eventBus: sessionEventBus,
+      webPushService,
+      sessionStore,
+      getApprovalTimeoutMs: () =>
+        systemSettingsService.getValues().mcpApprovalTimeoutMs,
+      applyAlwaysApproval: async (serverId, toolName) => {
+        // "Always approve" persists the tool with the standing `always`
+        // policy so subsequent calls auto-run under BOTH gate modes. Unlike
+        // `read`, `always` never bypasses Plan Mode's read-only guarantee
+        // (the runner proxy only auto-runs `read` there).
+        const server = await mcpServerStore.getById(serverId);
+        if (!server) return;
+        const nextPolicies = server.toolPolicies.filter((entry) => entry.name !== toolName);
+        nextPolicies.push({ name: toolName, policy: 'always' });
+        await mcpServerStore.update(serverId, { toolPolicies: nextPolicies });
+      },
+    });
+
   let shipRunnerRef: ShipRunner | undefined = deps.shipRunner;
   let securityServiceRef: SecurityAuditService | undefined = deps.securityService;
   const resolvedRunnerDispatcher = deps.runnerDispatcher ?? runnerHub;
@@ -720,6 +763,11 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       webPushService,
       customSkillStore,
       mcpServerStore,
+      onTurnCancelled: async (sessionId) => {
+        // Cancel pending MCP tool-call approvals: the runner proxy waiting
+        // on them is torn down with the turn.
+        await mcpApprovalService.cancelPendingForSession(sessionId);
+      },
       memoryStore,
       memoryTurnTokenSecret,
       strataProxyTokenSecret,
@@ -1220,6 +1268,11 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     runnerHub,
     delegatedMcpClient,
     mcpTestTimeoutMs: () => systemSettingsService.getValues().mcpTestTimeoutMs,
+  });
+  registerMcpApprovalRoutes(app, {
+    approvalService: mcpApprovalService,
+    memoryTokenSecret: memoryTurnTokenSecret,
+    now: deps.now,
   });
 
   // Global runtime settings (operational knobs; security policy stays Helm-locked).

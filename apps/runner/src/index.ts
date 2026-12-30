@@ -9,6 +9,12 @@ import {
 import { parseMemoryMcpCliArgs, runMemoryMcpServerStdio } from './memory/index.js';
 import { parseSkillsMcpCliArgs, runSkillsMcpServerStdio } from './skills/index.js';
 import {
+  parseMcpApprovalProxyCliArgs,
+  parseMcpApprovalProxyConfig,
+  runMcpApprovalProxyStdio,
+} from './mcp/approval-proxy.js';
+import { readFile } from 'node:fs/promises';
+import {
   acquireInstanceLock,
   ensureWindowsAutostart,
   getWindowsAutostartStatus,
@@ -311,6 +317,18 @@ export async function runRunnerCli(argv: string[] = process.argv): Promise<void>
     await runSkillsMcpServerStdio({
       skillsFilePath: mcpArgs.skillsFilePath,
     });
+    process.exit(0);
+    return;
+  }
+
+  if (argv.includes('--mcp-approval-proxy')) {
+    // Built-in gated MCP proxy: the harness only ever sees this runner
+    // executable + a per-turn 0600 config file path, never the upstream
+    // command/URL/credentials. Secrets stay inside the config file.
+    const proxyArgs = parseMcpApprovalProxyCliArgs(argv.slice(2));
+    const rawConfig = await readFile(proxyArgs.configFilePath, 'utf8');
+    const config = parseMcpApprovalProxyConfig(JSON.parse(rawConfig));
+    await runMcpApprovalProxyStdio({ config });
     process.exit(0);
     return;
   }

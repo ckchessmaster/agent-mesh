@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { McpApprovalCard } from './McpApprovalCard';
 import { describe, expect, it, vi } from 'vitest';
 import type {
   CliAuthStatusResponse,
@@ -54,6 +56,7 @@ import {
   normalizeDelegatedToolAllowlistForSubmit,
 } from './DelegatedMcpAccessFields';
 import { McpScopeFields } from './McpScopeFields';
+import { ApprovalRow } from './McpApprovalsPanel';
 import { McpServerModal } from './McpServerModal';
 import { SkillsAndMcpView } from './SkillsAndMcpView';
 import { ModelSelectorDropdown } from './ModelSelectorDropdown';
@@ -5847,6 +5850,8 @@ describe('MCP servers UI', () => {
     url: null,
     enabled: true,
     allowInPlanMode: false,
+    approvalMode: 'off',
+    toolPolicies: [],
     allowDelegation: false,
     delegatedAllowedTools: [],
     delegatedToolPrefix: null,
@@ -6144,5 +6149,139 @@ describe('MCP servers UI', () => {
       allowedProjectIds: null,
       allowedGroups: ['legacy-mcp-users'],
     });
+  });
+});
+
+describe('McpApprovalCard (SSR render)', () => {
+  const pendingApproval = {
+    requestId: 'req-1',
+    turnId: 't1',
+    serverId: 'srv-1',
+    serverName: 'github-mcp',
+    toolName: 'create_issue',
+    argsHash: 'a'.repeat(64),
+    redactedArgs: { title: 'Hello', api_key: '***redacted***' },
+    status: 'pending' as const,
+    expiresAt: new Date(Date.now() + 600_000).toISOString(),
+    timestamp: '2026-12-30T00:00:00.000Z',
+  };
+
+  it('renders the pending card with all four decision actions', () => {
+    const html = renderToStaticMarkup(
+      createElement(McpApprovalCard, { approval: pendingApproval, onDecide: () => {} }),
+    );
+    expect(html).toContain('MCP approval required');
+    expect(html).toContain('github-mcp');
+    expect(html).toContain('create_issue');
+    expect(html).toContain('Approve once');
+    expect(html).toContain('Approve for this session');
+    expect(html).toContain('Always approve');
+    expect(html).toContain('Deny');
+    // Secret-redacted args are shown, never raw values.
+    expect(html).toContain('***redacted***');
+  });
+
+  it('renders a resolved card without action buttons', () => {
+    const html = renderToStaticMarkup(
+      createElement(McpApprovalCard, {
+        approval: { ...pendingApproval, status: 'approved' as const, decision: 'approve_once' as const },
+      }),
+    );
+    expect(html).toContain('Approved');
+    expect(html).not.toContain('Approve once');
+    expect(html).not.toContain('Send denial');
+  });
+});
+
+describe('McpApprovalsPanel ApprovalRow (SSR render)', () => {
+  const pendingDto = {
+    id: 'req-1',
+    sessionId: 'sess-1',
+    turnId: 't1',
+    serverId: 'srv-1',
+    serverName: 'github-mcp',
+    toolName: 'create_issue',
+    argsHash: 'a'.repeat(64),
+    redactedArgs: { title: 'Hello' },
+    status: 'pending' as const,
+    decision: null,
+    reason: null,
+    outcome: null,
+    createdAt: '2026-12-30T00:00:00.000Z',
+    decidedAt: null,
+    expiresAt: '2026-12-30T00:10:00.000Z',
+  };
+
+  it('renders all four decision actions plus a denial-reason input for pending rows', () => {
+    const html = renderToStaticMarkup(
+      createElement(ApprovalRow, { approval: pendingDto, busy: false, onDecide: async () => {} }),
+    );
+    expect(html).toContain('create_issue');
+    expect(html).toContain('Pending');
+    expect(html).toContain('Approve');
+    expect(html).toContain('Session');
+    expect(html).toContain('Always');
+    expect(html).toContain('Deny');
+    expect(html).toContain('Denial reason (optional)');
+  });
+
+  it('renders resolved rows without decision controls', () => {
+    const html = renderToStaticMarkup(
+      createElement(ApprovalRow, {
+        approval: { ...pendingDto, status: 'denied' as const, reason: 'too risky' },
+        busy: false,
+        onDecide: async () => {},
+      }),
+    );
+    expect(html).toContain('Denied');
+    expect(html).toContain('too risky');
+    expect(html).not.toContain('Denial reason (optional)');
+    expect(html).not.toContain('>Approve<');
+  });
+});
+
+describe('McpServerModal tool-policy rows (SSR render)', () => {
+  const gatedServer: McpServerDto = {
+    id: 'srv-gated',
+    scope: 'global',
+    projectId: null,
+    name: 'gated-mcp',
+    description: '',
+    transport: 'stdio',
+    command: 'npx',
+    args: ['-y', 'gated'],
+    url: null,
+    enabled: true,
+    allowInPlanMode: false,
+    approvalMode: 'gate_writes',
+    toolPolicies: [
+      { name: 'read_file', policy: 'read' },
+      { name: 'danger_tool', policy: 'deny' },
+    ],
+    allowDelegation: false,
+    delegatedAllowedTools: [],
+    delegatedToolPrefix: null,
+    env: [],
+    headers: [],
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+  };
+
+  it('renders one input row per stored tool policy with stable values', () => {
+    const html = renderToStaticMarkup(
+      createElement(McpServerModal, {
+        projects: [],
+        onClose: () => {},
+        onSaved: () => {},
+        editing: gatedServer,
+      }),
+    );
+    expect(html).toContain('Tool policies');
+    // Each stored policy renders a name input carrying its value, so rows are
+    // data-driven (keyed by a stable rowId, not by the mutable name).
+    expect(html).toContain('value="read_file"');
+    expect(html).toContain('value="danger_tool"');
+    expect(html).toContain('Policy for read_file');
+    expect(html).toContain('Policy for danger_tool');
   });
 });
