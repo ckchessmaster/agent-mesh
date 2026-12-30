@@ -226,6 +226,56 @@ describe('McpApprovalService', () => {
     expect(calls).toEqual([{ serverId: 'srv-1', toolName: 'create_issue' }]);
   });
 
+  it('approve_always auto-approves a second call to the same tool in the current turn', async () => {
+    // The persisted `always` tool policy only reaches the runner proxy on the
+    // NEXT turn (it loads toolPolicies from --config-file at startup), so the
+    // decision must also persist a session grant: without it a second gated
+    // call to the same tool before the next turn re-prompts the user.
+    const { service, published } = makeService({
+      applyAlwaysApproval: async () => {},
+    });
+    const first = await service.createRequest({
+      sessionId: 'sess-1',
+      turnId: 'turn-1',
+      serverId: 'srv-1',
+      serverName: 'github-mcp',
+      toolName: 'create_issue',
+      args: { title: 'x' },
+      argsHash: computeMcpArgsHash({ title: 'x' }),
+    });
+    await service.decide(first.request.id, 'approve_always');
+
+    // Second call, SAME turn, different args: auto-approved silently.
+    const second = await service.createRequest({
+      sessionId: 'sess-1',
+      turnId: 'turn-1',
+      serverId: 'srv-1',
+      serverName: 'github-mcp',
+      toolName: 'create_issue',
+      args: { title: 'y' },
+      argsHash: computeMcpArgsHash({ title: 'y' }),
+    });
+    expect(second.autoApproved).toBe(true);
+    expect(second.request.status).toBe('approved');
+    expect(second.deduped).toBe(false);
+    // No second approval card is broadcast for the auto-approved call.
+    const requestedEvents = published.filter((p) => p.event.type === 'mcp_approval_requested');
+    expect(requestedEvents).toHaveLength(1);
+
+    // The grant is tool-scoped: a different tool in the same turn still gates.
+    const other = await service.createRequest({
+      sessionId: 'sess-1',
+      turnId: 'turn-1',
+      serverId: 'srv-1',
+      serverName: 'github-mcp',
+      toolName: 'delete_repo',
+      args: { repo: 'a/b' },
+      argsHash: computeMcpArgsHash({ repo: 'a/b' }),
+    });
+    expect(other.autoApproved).toBe(false);
+    expect(other.request.status).toBe('pending');
+  });
+
   it('refuses to decide a request whose deadline already passed (lazy expiry)', async () => {
     const store = new InMemoryMcpApprovalStore();
     const past = new Date('2026-12-30T00:00:00.000Z');

@@ -124,9 +124,13 @@ export class McpApprovalService {
 
   /**
    * Applies a user decision. `approve_session` persists a session grant;
-   * `approve_always` records the tool as `read` in the server's tool
-   * policies. Always broadcasts the resolution and restores the session
-   * status when no pending approvals remain.
+   * `approve_always` records the tool as `always` in the server's tool
+   * policies AND persists a session grant, because the policy change only
+   * reaches the runner proxy on the NEXT turn (it loads `toolPolicies` from
+   * its `--config-file` at startup) — without the grant a second call to the
+   * same tool in the current turn would re-prompt the user. Always
+   * broadcasts the resolution and restores the session status when no
+   * pending approvals remain.
    */
   async decide(
     id: string,
@@ -159,7 +163,12 @@ export class McpApprovalService {
       return latest ? toApprovalDto(latest) : null;
     }
 
-    if (decision === 'approve_session') {
+    if (decision === 'approve_session' || decision === 'approve_always') {
+      // `approve_always` needs the session grant too: the persisted `always`
+      // tool policy only reaches the runner proxy on the NEXT turn (the proxy
+      // loads `toolPolicies` from its `--config-file` at startup), so without
+      // the grant a second call to the same tool in the CURRENT turn would
+      // create a fresh pending request and re-prompt the user.
       await this.deps.store.grantSessionAccess(record.sessionId, record.serverId, record.toolName);
     }
     if (decision === 'approve_always' && this.deps.applyAlwaysApproval) {
