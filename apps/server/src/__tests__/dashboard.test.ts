@@ -324,6 +324,167 @@ describe('DashboardService', () => {
     expect(analytics.modelMatrix).toHaveLength(3);
   });
 
+  it('computes first-pass review rate with exact counts and excludes skipped/unreviewed runs', async () => {
+    const f = await createFixture();
+    const pipeline = (overrides: Partial<ShipPipelineDetails> = {}): ShipPipelineDetails => ({
+      prChecks: [],
+      releaseWorkflowStatus: 'none',
+      releasePublished: false,
+      releaseDraft: false,
+      ...overrides,
+    });
+
+    async function addShipRun(overrides: {
+      ciStatus?: 'unknown' | 'pending' | 'passing' | 'failing';
+      ciFixAttempts?: number;
+      reviewFixAttempts?: number;
+      pipelineDetails?: ShipPipelineDetails | null;
+      mergedAt?: Date | null;
+    }) {
+      const session = await f.sessionStore.create({
+        title: `Ship ${Math.random().toString(36).slice(2, 8)}`,
+        mode: 'autopilot',
+        phase: 'ship',
+        status: 'idle',
+      });
+      const run = await f.shipStore.create({
+        sessionId: session.id,
+        branchName: 'agentmesh/first-pass',
+        status: 'completed',
+        ciStatus: overrides.ciStatus ?? 'unknown',
+        ciFixAttempts: overrides.ciFixAttempts ?? 0,
+        reviewFixAttempts: overrides.reviewFixAttempts ?? 0,
+        pipelineDetails: overrides.pipelineDetails ?? null,
+      });
+      if (overrides.mergedAt) {
+        await f.shipStore.update(run.id, { mergedAt: overrides.mergedAt });
+      }
+      return run;
+    }
+
+    const mergedAt = new Date();
+
+    // 1. approve + 0 review fixes → evaluated, first-pass; CI passing + 0 fixes → CI first-pass
+    await addShipRun({
+      ciStatus: 'passing',
+      ciFixAttempts: 0,
+      pipelineDetails: pipeline({ reviewVerdict: 'approve' }),
+    });
+    // 2. comment + 0 review fixes → evaluated, first-pass (comment clears review)
+    await addShipRun({
+      ciStatus: 'passing',
+      ciFixAttempts: 0,
+      pipelineDetails: pipeline({ reviewVerdict: 'comment' }),
+    });
+    // 3. approve but needed a review fix loop → evaluated, NOT first-pass; CI first-pass
+    await addShipRun({
+      ciStatus: 'passing',
+      ciFixAttempts: 0,
+      reviewFixAttempts: 1,
+      pipelineDetails: pipeline({ reviewVerdict: 'approve' }),
+    });
+    // 4. request_changes with 0 fix attempts → evaluated, NOT first-pass; CI failing + fixes → not first-pass
+    await addShipRun({
+      ciStatus: 'failing',
+      ciFixAttempts: 2,
+      pipelineDetails: pipeline({ reviewVerdict: 'request_changes' }),
+    });
+    // 5. skipPrReview → excluded from review denominator even with verdict + fix attempts; CI unknown → excluded
+    await addShipRun({
+      ciStatus: 'unknown',
+      reviewFixAttempts: 1,
+      pipelineDetails: pipeline({ skipPrReview: true, reviewVerdict: 'approve' }),
+    });
+    // 6. merged, no verdict, no review fixes → excluded from review; merged → CI-evaluated first-pass
+    await addShipRun({ ciStatus: 'unknown', ciFixAttempts: 0, mergedAt });
+    // 7. failed with no pipeline details → excluded from both
+    await addShipRun({ ciStatus: 'unknown' });
+
+    const analytics = await f.service.getAnalytics({ range: '7d' }, new Date());
+
+    // Review: evaluated = {1,2,3,4} = 4; first-pass = {1,2} = 2 → 50%
+    expect(analytics.kpis.firstPassReviewRate).toBe(50);
+    expect(analytics.shipQuality.firstPassReviewRate).toBe(50);
+    expect(analytics.shipQuality.firstPassReviewPassed).toBe(2);
+    expect(analytics.shipQuality.firstPassReviewTotal).toBe(4);
+    // CI: evaluated = {1,2,3,4,6} = 5; first-pass = {1,2,3,6} = 4 → 80%
+    expect(analytics.kpis.firstPassCiRate).toBe(80);
+    expect(analytics.shipQuality.firstPassCiRate).toBe(80);
+    expect(analytics.shipQuality.firstPassCiPassed).toBe(4);
+    expect(analytics.shipQuality.firstPassCiTotal).toBe(5);
+  });
+
+  it('returns null first-pass review rate when no PR reviews are evaluated', async () => {
+    const f = await createFixture();
+    const session = await f.sessionStore.create({
+      title: 'Unreviewed ship',
+      mode: 'autopilot',
+      phase: 'ship',
+      status: 'idle',
+    });
+    await f.shipStore.create({
+      sessionId: session.id,
+      branchName: 'agentmesh/no-review',
+      status: 'failed',
+    });
+
+    const analytics = await f.service.getAnalytics({ range: '7d' }, new Date());
+
+    expect(analytics.kpis.firstPassReviewRate).toBeNull();
+    expect(analytics.kpis.firstPassCiRate).toBeNull();
+    expect(analytics.shipQuality.firstPassReviewRate).toBeNull();
+    expect(analytics.shipQuality.firstPassReviewPassed).toBe(0);
+    expect(analytics.shipQuality.firstPassReviewTotal).toBe(0);
+    expect(analytics.shipQuality.firstPassCiPassed).toBe(0);
+    expect(analytics.shipQuality.firstPassCiTotal).toBe(0);
+  });
+
+  it('exposes exact successTurns and failoverOutTurns counts in the model matrix', async () => {
+    const f = await createFixture();
+    const provider = await f.providerStore.create({
+      id: 'matrix-prov',
+      name: 'Matrix Provider',
+      kind: 'strata',
+      harnessType: 'codex',
+      modelId: 'qwen-32b',
+    });
+    const createdAt = new Date(Date.now() - 60_000);
+
+    // One clean success + one failed-over turn in the implement phase
+    await f.usageStore.record({
+      providerId: provider.id,
+      modelId: 'qwen-32b',
+      phase: 'implement',
+      outcome: 'success',
+      durationMs: 1000,
+      createdAt,
+    });
+    await f.usageStore.record({
+      providerId: provider.id,
+      modelId: 'qwen-32b',
+      phase: 'implement',
+      outcome: '503_failover',
+      failureReason: 'timeout',
+      isFailover: true,
+      durationMs: 2000,
+      createdAt,
+    });
+
+    const analytics = await f.service.getAnalytics({ range: '7d' }, new Date());
+    const row = analytics.modelMatrix.find((r) => r.providerId === provider.id)!;
+
+    expect(row.totalTurns).toBe(2);
+    expect(row.phases.implement).toMatchObject({
+      turns: 2,
+      successRate: 50,
+      successTurns: 1,
+    });
+    expect(row.fallbackOutPct).toBe(50);
+    expect(row.failoverOutTurns).toBe(1);
+    // Empty phases carry zero counts
+    expect(row.phases.grill_plan).toMatchObject({ turns: 0, successTurns: 0 });
+  });
+
   it('registers dashboard and scan-all routes skipping already-scanning projects', async () => {
     const f = await createFixture();
     const pScanning = await f.projectStore.create({ name: 'Already Scanning' });
@@ -739,7 +900,7 @@ describe('DashboardService', () => {
 
       // Model capability matrix Review column reflects the child session
       const matrixRow = analytics.modelMatrix.find((r) => r.providerId === subProv.id)!;
-      expect(matrixRow.phases.review).toEqual({ turns: 1, successRate: 100 });
+      expect(matrixRow.phases.review).toEqual({ turns: 1, successRate: 100, successTurns: 1 });
 
       expect(analytics.projectId).toBe(params.projectId ?? null);
     }

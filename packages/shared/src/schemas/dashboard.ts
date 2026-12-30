@@ -393,6 +393,11 @@ export const DashboardShipQualitySchema = z.object({
   stalledCount: z.number().int().nonnegative(),
   cancelledCount: z.number().int().nonnegative(),
   firstPassCiRate: z.number().nullable(),
+  firstPassCiPassed: z.number().int().nonnegative(),
+  firstPassCiTotal: z.number().int().nonnegative(),
+  firstPassReviewRate: z.number().nullable(),
+  firstPassReviewPassed: z.number().int().nonnegative(),
+  firstPassReviewTotal: z.number().int().nonnegative(),
   avgCiFixAttempts: z.number().nullable(),
   avgReviewFixAttempts: z.number().nullable(),
   mergeRate: z.number().nullable(),
@@ -408,7 +413,9 @@ export type DashboardShipQuality = z.infer<typeof DashboardShipQualitySchema>;
 export const ModelPhaseCellSchema = z.object({
   turns: z.number().int().nonnegative(),
   successRate: z.number().nullable(),
+  successTurns: z.number().int().nonnegative(),
 });
+export type ModelPhaseCell = z.infer<typeof ModelPhaseCellSchema>;
 
 export const ModelCapabilityRowSchema = z.object({
   providerId: z.string(),
@@ -423,6 +430,7 @@ export const ModelCapabilityRowSchema = z.object({
     ci_fix: ModelPhaseCellSchema,
   }),
   fallbackOutPct: z.number().nullable(),
+  failoverOutTurns: z.number().int().nonnegative(),
   medianTurnMs: z.number().nullable(),
 });
 export type ModelCapabilityRow = z.infer<typeof ModelCapabilityRowSchema>;
@@ -432,6 +440,7 @@ export const DashboardAnalyticsKpisSchema = z.object({
   localOffloadPct: z.number().nullable(),
   localOffloadDeltaPts: z.number().nullable(),
   firstPassCiRate: z.number().nullable(),
+  firstPassReviewRate: z.number().nullable(),
   fallbackCount: z.number().int().nonnegative(),
   fallbackBreakdown: FallbackCauseBreakdownSchema,
   medianTurnMs: z.number().nullable(),
