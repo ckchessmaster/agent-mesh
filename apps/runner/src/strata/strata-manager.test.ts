@@ -581,10 +581,16 @@ describe('StrataManager (Managed PolyStrata)', () => {
       ),
     ).toEqual([9876]);
 
-    const alivePids = new Set<number>([4321]);
+    // performStop intentionally refuses to terminate its own process.pid
+    // (self-protection guard), so the fake orphan PID must never equal the
+    // PID of the process running this test. A hardcoded constant can
+    // collide with a CI runner's vitest worker PID and make this test
+    // flaky (observed on PR #300 CI: worker PID 4321 skipped the kill).
+    const orphanPid = process.pid === 4321 ? 4322 : 4321;
+    const alivePids = new Set<number>([orphanPid]);
     const fx = makeFixtures({
       alivePids,
-      netstatStdout: '  TCP    0.0.0.0:8080           0.0.0.0:0              LISTENING       4321\n',
+      netstatStdout: `  TCP    0.0.0.0:8080           0.0.0.0:0              LISTENING       ${orphanPid}\n`,
       loopbackHealthOk: false,
       lanHealthOk: false,
       modelsOk: false,
@@ -595,7 +601,7 @@ describe('StrataManager (Managed PolyStrata)', () => {
     const stopOutcome = await fx.manager.control('stop');
     expect(stopOutcome.ok).toBe(true);
     expect(stopOutcome.status.state).toBe('stopped');
-    expect(alivePids.has(4321)).toBe(false);
+    expect(alivePids.has(orphanPid)).toBe(false);
   });
 
   it('captures server.log crash tail on premature exit and sends JSON body on POST /unload', async () => {
