@@ -68,6 +68,7 @@ const SETTING_FIELD_SCHEMAS = {
   turnInactivityTimeoutMs: z.number().int().min(60_000).max(14_400_000),
   turnMaxWallClockMs: z.number().int().min(60_000).max(28_800_000),
   handoffMaxBytes: z.number().int().min(4_096).max(131_072),
+  mcpApprovalTimeoutMs: z.number().int().min(60_000).max(3_600_000),
   // Memory & Security
   memoryPromptBudgetChars: z.number().int().min(500).max(32_000),
   memoryPromptMaxItems: z.number().int().min(1).max(100),
@@ -158,6 +159,7 @@ export const PatchSystemSettingsInputSchema = z
     ),
     turnMaxWallClockMs: nullableOptional(SETTING_FIELD_SCHEMAS.turnMaxWallClockMs),
     handoffMaxBytes: nullableOptional(SETTING_FIELD_SCHEMAS.handoffMaxBytes),
+    mcpApprovalTimeoutMs: nullableOptional(SETTING_FIELD_SCHEMAS.mcpApprovalTimeoutMs),
     memoryPromptBudgetChars: nullableOptional(
       SETTING_FIELD_SCHEMAS.memoryPromptBudgetChars,
     ),
@@ -296,12 +298,13 @@ export const SYSTEM_SETTINGS_SECTIONS: readonly SystemSettingSectionDescriptor[]
       id: 'general',
       label: 'General & Turns',
       description:
-        'Attachment size cap, turn timeouts, and handoff brief budget.',
+        'Attachment size cap, turn timeouts, MCP approval wait budget, and handoff brief budget.',
       keys: [
         'maxAttachmentBytes',
         'turnInactivityTimeoutMs',
         'turnMaxWallClockMs',
         'handoffMaxBytes',
+        'mcpApprovalTimeoutMs',
       ],
     },
     {
@@ -376,6 +379,7 @@ export const SYSTEM_SETTING_DEFAULTS: SystemSettingsValues = {
   turnInactivityTimeoutMs: 1_200_000,
   turnMaxWallClockMs: 7_200_000,
   handoffMaxBytes: 24_576,
+  mcpApprovalTimeoutMs: 600_000,
   memoryPromptBudgetChars: 4_000,
   memoryPromptMaxItems: 15,
   securityAuditIntervalMs: 3_600_000,

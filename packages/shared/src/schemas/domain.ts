@@ -1,5 +1,10 @@
 import { z } from 'zod';
 import {
+  McpApprovalModeSchema,
+  McpToolPolicyEntrySchema,
+  MCP_TOOL_POLICY_MAX_ENTRIES,
+} from './mcp-approvals.js';
+import {
   decodeAndMeasureBase64Bytes,
   MAX_SKILL_COMPANION_BASE64_LENGTH,
   MAX_SKILL_COMPANION_FILE_BYTES,
@@ -1643,6 +1648,13 @@ export type McpServerEntryDto = z.infer<typeof McpServerEntryDtoSchema>;
 export const DelegatedToolAccessSchema = z.enum(['read', 'write']);
 export type DelegatedToolAccess = z.infer<typeof DelegatedToolAccessSchema>;
 
+export {
+  McpApprovalModeSchema,
+  McpToolPolicySchema,
+  McpToolPolicyEntrySchema,
+  MCP_TOOL_POLICY_MAX_ENTRIES,
+} from './mcp-approvals.js';
+
 export const DelegatedAllowedToolSchema = z.object({
   name: z.string().trim().min(1).max(200),
   access: DelegatedToolAccessSchema.default('write'),
@@ -1669,6 +1681,10 @@ export const McpServerDtoSchema = z.object({
   url: z.string().max(2000).nullable().default(null),
   enabled: z.boolean().default(true),
   allowInPlanMode: z.boolean().default(false),
+  /** Approval gating mode for agent-turn tool calls from this server. */
+  approvalMode: McpApprovalModeSchema.default('off'),
+  /** Per-tool read/write/deny policies applied when `approvalMode` gates. */
+  toolPolicies: z.array(McpToolPolicyEntrySchema).max(MCP_TOOL_POLICY_MAX_ENTRIES).default([]),
   allowDelegation: z.boolean().default(false),
   delegatedAllowedTools: z.array(DelegatedAllowedToolSchema).max(500).default([]),
   delegatedToolPrefix: z.string().max(32).nullable().default(null),
@@ -1858,6 +1874,12 @@ export const CreateMcpServerInputSchema = z
     url: z.string().trim().max(2000).optional(),
     enabled: z.boolean().default(true),
     allowInPlanMode: z.boolean().default(false),
+    approvalMode: McpApprovalModeSchema.default('off'),
+    toolPolicies: z
+      .array(McpToolPolicyEntrySchema)
+      .max(MCP_TOOL_POLICY_MAX_ENTRIES)
+      .optional()
+      .default([]),
     allowDelegation: z.boolean().default(false),
     delegatedAllowedTools: z.array(DelegatedAllowedToolSchema).max(500).default([]),
     delegatedToolPrefix: z
@@ -1882,6 +1904,11 @@ export const UpdateMcpServerInputSchema = z
     url: z.string().trim().max(2000).nullable().optional(),
     enabled: z.boolean().optional(),
     allowInPlanMode: z.boolean().optional(),
+    approvalMode: McpApprovalModeSchema.optional(),
+    toolPolicies: z
+      .array(McpToolPolicyEntrySchema)
+      .max(MCP_TOOL_POLICY_MAX_ENTRIES)
+      .optional(),
     allowDelegation: z.boolean().optional(),
     delegatedAllowedTools: z.array(DelegatedAllowedToolSchema).max(500).optional(),
     delegatedToolPrefix: z

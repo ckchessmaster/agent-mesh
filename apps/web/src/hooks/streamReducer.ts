@@ -34,6 +34,23 @@ export interface LiveNotice {
   cooldownSeconds?: number | null;
 }
 
+/** Live MCP tool-call approval gate card state (chat stream). */
+export interface LiveMcpApproval {
+  requestId: string;
+  turnId: string;
+  serverId: string;
+  serverName: string;
+  toolName: string;
+  argsHash: string;
+  /** Secret-redacted tool arguments (server never broadcasts raw values). */
+  redactedArgs: unknown | null;
+  status: 'pending' | 'approved' | 'denied' | 'expired' | 'cancelled';
+  decision?: 'approve_once' | 'approve_session' | 'approve_always' | 'deny';
+  reason?: string;
+  expiresAt: string;
+  timestamp: string;
+}
+
 export interface LiveStreamState {
   isStreaming: boolean;
   activeTurnId: string | null;
@@ -56,6 +73,11 @@ export interface LiveStreamState {
    */
   cancelledTurnIds: string[];
   notices: LiveNotice[];
+  /**
+   * MCP approval gate cards observed on this session's stream, oldest last.
+   * Resolved cards stay visible (with their outcome) until the next turn.
+   */
+  mcpApprovals: LiveMcpApproval[];
   lastError: string | null;
   lastUsage: {
     inputTokens: number;
@@ -107,6 +129,8 @@ export const SSE_EVENT_TYPES: readonly RunnerTurnEventType[] = [
   'turn_cancelled',
   'ship_updated',
   'session_notice',
+  'mcp_approval_requested',
+  'mcp_approval_resolved',
 ];
 
 export function createInitialStreamState(): LiveStreamState {
@@ -127,6 +151,7 @@ export function createInitialStreamState(): LiveStreamState {
     seenEventIds: [],
     cancelledTurnIds: [],
     notices: [],
+    mcpApprovals: [],
     lastError: null,
     lastUsage: null,
     contextUsage: null,
@@ -164,6 +189,7 @@ export function applyStreamEvent(state: LiveStreamState, event: RunnerTurnEvent)
         streamingThought: '',
         liveToolCalls: [],
         activity: [],
+        mcpApprovals: [],
         seenEventIds: event.eventId ? [event.eventId] : [],
         lastError: null,
       };
@@ -356,6 +382,7 @@ export function applyStreamEvent(state: LiveStreamState, event: RunnerTurnEvent)
         streamingThought: '',
         liveToolCalls: [],
         activity: [],
+        mcpApprovals: [],
         lastError: null,
         seenEventIds,
       };
@@ -367,6 +394,9 @@ export function applyStreamEvent(state: LiveStreamState, event: RunnerTurnEvent)
         activeTurnId: null,
         turnStartedAt: null,
         completedMessageId: null,
+        mcpApprovals: state.mcpApprovals.map((a) =>
+          a.status === 'pending' ? { ...a, status: 'cancelled' as const } : a,
+        ),
         lastError: event.error,
         seenEventIds,
       };
@@ -418,6 +448,51 @@ export function applyStreamEvent(state: LiveStreamState, event: RunnerTurnEvent)
         notices: [...state.notices.slice(-19), notice],
         seenEventIds,
       };
+    }
+
+    case 'mcp_approval_requested': {
+      // Dedupe by requestId: replayed/Last-Event-ID catch-up frames must not
+      // stack duplicate approval cards.
+      if (state.mcpApprovals.some((a) => a.requestId === event.requestId)) {
+        return { ...state, seenEventIds };
+      }
+      const approval: LiveMcpApproval = {
+        requestId: event.requestId,
+        turnId: event.turnId,
+        serverId: event.serverId,
+        serverName: event.serverName,
+        toolName: event.toolName,
+        argsHash: event.argsHash,
+        redactedArgs: (event.redactedArgs as unknown) ?? null,
+        status: 'pending',
+        expiresAt: event.expiresAt,
+        timestamp: event.timestamp,
+      };
+      return {
+        ...state,
+        isStreaming: true,
+        activeTurnId: state.activeTurnId ?? event.turnId,
+        mcpApprovals: [...state.mcpApprovals.slice(-19), approval],
+        seenEventIds,
+      };
+    }
+
+    case 'mcp_approval_resolved': {
+      const idx = state.mcpApprovals.findIndex((a) => a.requestId === event.requestId);
+      if (idx === -1) {
+        return { ...state, seenEventIds };
+      }
+      const mcpApprovals = state.mcpApprovals.map((a, i) =>
+        i === idx
+          ? {
+              ...a,
+              status: event.status,
+              decision: event.decision ?? undefined,
+              reason: event.reason ?? undefined,
+            }
+          : a,
+      );
+      return { ...state, mcpApprovals, seenEventIds };
     }
 
     default:

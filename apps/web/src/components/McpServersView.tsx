@@ -290,6 +290,18 @@ export function McpServersView({
                           Plan Mode: off
                         </span>
                       )}
+                      {(server.approvalMode ?? 'off') !== 'off' && (
+                        <span
+                          className="rounded-md border border-amber-600/35 dark:border-amber-500/35 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-400"
+                          title={
+                            server.approvalMode === 'gate_all'
+                              ? 'Every tool call requires approval'
+                              : 'Write and unclassified tool calls require approval'
+                          }
+                        >
+                          {server.approvalMode === 'gate_all' ? 'Gate: all' : 'Gate: writes'}
+                        </span>
+                      )}
                       {server.allowDelegation && (
                         <span className="rounded-md border border-indigo-600/35 dark:border-indigo-500/35 bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 dark:text-indigo-400">
                           Delegated: {(server.delegatedAllowedTools ?? []).length}{' '}

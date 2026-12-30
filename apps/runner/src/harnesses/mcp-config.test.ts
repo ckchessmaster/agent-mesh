@@ -19,6 +19,7 @@ import {
   memoryApiBaseUrlFromServerUrl,
   resolveDesktopMcpCommand,
   resolveMemoryMcpCommand,
+  resolveMcpApprovalProxyCommand,
   stageMcpConfigForTurn,
   type HarnessTurnRequest,
 } from './index.js';
@@ -1265,5 +1266,213 @@ describe('agy ACP native MCP server conversion (buildAgyAcpMcpServers)', () => {
         platform: 'linux',
       }),
     ).rejects.toThrow(/header-file helper/i);
+  });
+});
+
+describe('Approval-gated custom MCP servers (approval proxy staging)', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  async function makeTempRoot(): Promise<string> {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'am-approval-mcp-'));
+    tempDirs.push(root);
+    return root;
+  }
+
+  it('replaces gated stdio servers with the runner approval proxy + 0600 config file', async () => {
+    const root = await makeTempRoot();
+    const staged = await stageMcpConfigForTurn({
+      computerUse: false,
+      harness: 'claude',
+      sessionId: 'sess-gate-1',
+      turnId: 'turn-1',
+      stateRoot: path.join(root, 'state'),
+      worktreePath: path.join(root, 'worktree'),
+      platform: 'linux',
+      customServers: [
+        {
+          name: 'github-mcp',
+          transport: 'stdio',
+          command: 'npx',
+          args: ['-y', '@modelcontextprotocol/server-github'],
+          env: { GITHUB_TOKEN: 'tok-secret' },
+          allowInPlanMode: false,
+          serverId: 'srv-1',
+          approvalMode: 'gate_writes',
+          toolPolicies: [{ name: 'search_repos', policy: 'read' }],
+          planMode: false,
+        },
+      ],
+      approvalGateContext: {
+        apiBaseUrl: 'https://mesh.example.com',
+        turnToken: 'turn-tok-1',
+      },
+    });
+
+    // The harness-facing spec must be the runner proxy, never the raw command.
+    const spec = staged.servers['github-mcp'];
+    expect(spec).toBeDefined();
+    expect(spec?.command).not.toBe('npx');
+    expect(spec?.args).toContain('--mcp-approval-proxy');
+    const configFileIdx = (spec?.args ?? []).indexOf('--config-file');
+    expect(configFileIdx).toBeGreaterThanOrEqual(0);
+    const configFile = (spec?.args ?? [])[configFileIdx + 1];
+    expect(configFile).toContain('-approval-github-mcp.json');
+
+    // The config file is 0600 and carries the decrypted upstream + credentials.
+    const stat = await fs.stat(configFile);
+    expect(stat.mode & 0o777).toBe(0o600);
+    const config = JSON.parse(await fs.readFile(configFile, 'utf8')) as Record<string, unknown>;
+    expect(config.serverId).toBe('srv-1');
+    expect(config.serverName).toBe('github-mcp');
+    expect(config.approvalMode).toBe('gate_writes');
+    expect(config.toolPolicies).toEqual([{ name: 'search_repos', policy: 'read' }]);
+    expect(config.turnToken).toBe('turn-tok-1');
+    expect((config.upstream as Record<string, unknown>).command).toBe('npx');
+    // The claude manifest references the proxy, not the upstream command.
+    const claudeJson = JSON.parse(
+      await fs.readFile(staged.claudeConfigPath!, 'utf8'),
+    ) as { mcpServers: Record<string, { command?: string; args?: string[] }> };
+    expect(claudeJson.mcpServers['github-mcp']?.command).not.toBe('npx');
+    expect(claudeJson.mcpServers['github-mcp']?.args).toContain('--mcp-approval-proxy');
+
+    // cleanup() deletes the secret-bearing config file and the manifest.
+    await staged.cleanup();
+    await expect(fs.stat(configFile)).rejects.toThrow();
+    await expect(fs.stat(staged.claudeConfigPath!)).rejects.toThrow();
+  });
+
+  it('keeps approvalMode off servers on their raw spec (no proxy)', async () => {
+    const root = await makeTempRoot();
+    const staged = await stageMcpConfigForTurn({
+      computerUse: false,
+      harness: 'claude',
+      sessionId: 'sess-gate-2',
+      turnId: 'turn-1',
+      stateRoot: path.join(root, 'state'),
+      worktreePath: path.join(root, 'worktree'),
+      platform: 'linux',
+      customServers: [
+        {
+          name: 'plain-mcp',
+          transport: 'stdio',
+          command: 'npx',
+          args: ['-y', 'plain'],
+          allowInPlanMode: false,
+          serverId: 'srv-2',
+          approvalMode: 'off',
+        },
+      ],
+      approvalGateContext: { apiBaseUrl: 'https://mesh.example.com', turnToken: 'tok' },
+    });
+    expect(staged.servers['plain-mcp']?.command).toBe('npx');
+    expect(staged.servers['plain-mcp']?.args).not.toContain('--mcp-approval-proxy');
+    await staged.cleanup();
+  });
+
+  it('stages gated remotes behind the proxy with headers inside the 0600 config', async () => {
+    const root = await makeTempRoot();
+    const staged = await stageMcpConfigForTurn({
+      computerUse: false,
+      harness: 'claude',
+      sessionId: 'sess-gate-3',
+      turnId: 'turn-1',
+      stateRoot: path.join(root, 'state'),
+      worktreePath: path.join(root, 'worktree'),
+      platform: 'linux',
+      customServers: [
+        {
+          name: 'remote-tools',
+          transport: 'http',
+          url: 'https://mcp.example.com/mcp',
+          headers: { Authorization: 'Bearer secret-pat' },
+          allowInPlanMode: true,
+          serverId: 'srv-3',
+          approvalMode: 'gate_all',
+          planMode: true,
+        },
+      ],
+      approvalGateContext: { apiBaseUrl: 'https://mesh.example.com', turnToken: 'tok-3' },
+    });
+    const spec = staged.servers['remote-tools'];
+    expect(spec?.args).toContain('--mcp-approval-proxy');
+    const configFile = (spec?.args ?? [])[(spec?.args ?? []).indexOf('--config-file') + 1];
+    const config = JSON.parse(await fs.readFile(configFile, 'utf8')) as {
+      upstream: Record<string, unknown>;
+      planMode: boolean;
+      approvalMode: string;
+    };
+    expect(config.approvalMode).toBe('gate_all');
+    expect(config.planMode).toBe(true);
+    expect(config.upstream.transport).toBe('http');
+    expect(config.upstream.headers).toEqual({ Authorization: 'Bearer secret-pat' });
+    // The manifest must NOT leak the remote headers (proxy is stdio now).
+    const claudeJson = JSON.parse(
+      await fs.readFile(staged.claudeConfigPath!, 'utf8'),
+    ) as { mcpServers: Record<string, Record<string, unknown>> };
+    expect(JSON.stringify(claudeJson.mcpServers['remote-tools'])).not.toContain('secret-pat');
+    await staged.cleanup();
+  });
+
+  it('fails closed (empty credentials) when no gate context is provided', async () => {
+    const root = await makeTempRoot();
+    const staged = await stageMcpConfigForTurn({
+      computerUse: false,
+      harness: 'claude',
+      sessionId: 'sess-gate-4',
+      turnId: 'turn-1',
+      stateRoot: path.join(root, 'state'),
+      worktreePath: path.join(root, 'worktree'),
+      platform: 'linux',
+      customServers: [
+        {
+          name: 'gated-mcp',
+          transport: 'stdio',
+          command: 'npx',
+          args: ['-y', 'gated'],
+          allowInPlanMode: false,
+          serverId: 'srv-4',
+          approvalMode: 'gate_writes',
+        },
+      ],
+      // No approvalGateContext => proxy stages with empty credentials and
+      // denies every gated call (fail closed) instead of exposing raw access.
+    });
+    const spec = staged.servers['gated-mcp'];
+    expect(spec?.args).toContain('--mcp-approval-proxy');
+    const configFile = (spec?.args ?? [])[(spec?.args ?? []).indexOf('--config-file') + 1];
+    const config = JSON.parse(await fs.readFile(configFile, 'utf8')) as {
+      apiBaseUrl: string;
+      turnToken: string;
+    };
+    expect(config.apiBaseUrl).toBe('');
+    expect(config.turnToken).toBe('');
+    await staged.cleanup();
+  });
+
+  it('resolves the approval proxy command like the built-in MCP servers', () => {
+    const compiled = resolveMcpApprovalProxyCommand({
+      execPath: '/opt/runner/agentmesh-runner',
+      argv1: '/opt/runner/agentmesh-runner',
+      isSea: true,
+    });
+    expect(compiled.command).toBe('/opt/runner/agentmesh-runner');
+    expect(compiled.args).toContain('--mcp-approval-proxy');
+
+    const tsxRun = resolveMcpApprovalProxyCommand({
+      execPath: process.execPath,
+      argv1: path.join(process.cwd(), 'src/index.ts'),
+      isSea: false,
+    });
+    expect(tsxRun.args).toContain('--import');
+    expect(tsxRun.args).toContain('--mcp-approval-proxy');
   });
 });

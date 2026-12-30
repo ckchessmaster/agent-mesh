@@ -558,3 +558,97 @@ describe('streamReducer cancellation hygiene', () => {
     expect(state.cancelledTurnIds).toContain('t-old');
   });
 });
+
+describe('streamReducer MCP approval gates', () => {
+  const requested: RunnerTurnEvent = {
+    type: 'mcp_approval_requested',
+    sessionId: 's1',
+    turnId: 't1',
+    timestamp: TS,
+    requestId: 'req-1',
+    serverId: 'srv-1',
+    serverName: 'github-mcp',
+    toolName: 'create_issue',
+    argsHash: 'a'.repeat(64),
+    redactedArgs: { title: 'Hello' },
+    expiresAt: '2026-12-01T15:10:00.000Z',
+  };
+
+  it('subscribes to the approval SSE event types', () => {
+    expect(SSE_EVENT_TYPES).toContain('mcp_approval_requested');
+    expect(SSE_EVENT_TYPES).toContain('mcp_approval_resolved');
+  });
+
+  it('adds a pending approval card and dedupes replays', () => {
+    let state = applyStreamEvent(createInitialStreamState(), requested);
+    expect(state.mcpApprovals).toHaveLength(1);
+    expect(state.mcpApprovals[0]).toMatchObject({
+      requestId: 'req-1',
+      serverName: 'github-mcp',
+      toolName: 'create_issue',
+      status: 'pending',
+    });
+
+    // Replayed frame (Last-Event-ID catch-up) must not duplicate the card.
+    state = applyStreamEvent(state, { ...requested, eventId: 'evt-1' });
+    state = applyStreamEvent(state, { ...requested, eventId: 'evt-1' });
+    expect(state.mcpApprovals).toHaveLength(1);
+  });
+
+  it('marks the card resolved with decision + reason', () => {
+    let state = applyStreamEvent(createInitialStreamState(), requested);
+    state = applyStreamEvent(state, {
+      type: 'mcp_approval_resolved',
+      sessionId: 's1',
+      turnId: 't1',
+      timestamp: TS,
+      requestId: 'req-1',
+      serverName: 'github-mcp',
+      toolName: 'create_issue',
+      status: 'approved',
+      decision: 'approve_session',
+      reason: undefined,
+    });
+    expect(state.mcpApprovals[0]?.status).toBe('approved');
+    expect(state.mcpApprovals[0]?.decision).toBe('approve_session');
+
+    // Unknown requestId resolves are ignored.
+    state = applyStreamEvent(state, {
+      type: 'mcp_approval_resolved',
+      sessionId: 's1',
+      turnId: 't1',
+      timestamp: TS,
+      requestId: 'req-unknown',
+      serverName: 'github-mcp',
+      toolName: 'create_issue',
+      status: 'denied',
+    });
+    expect(state.mcpApprovals).toHaveLength(1);
+  });
+
+  it('clears approval cards on turn start/complete and cancels pending on failure', () => {
+    let state = applyStreamEvent(createInitialStreamState(), requested);
+    state = applyStreamEvent(state, {
+      type: 'turn_started',
+      sessionId: 's1',
+      turnId: 't2',
+      timestamp: TS,
+      harness: 'claude',
+      accountId: 'acct-1',
+      model: 'm',
+      tier: 'high',
+      phase: 'implement',
+    });
+    expect(state.mcpApprovals).toEqual([]);
+
+    state = applyStreamEvent(createInitialStreamState(), requested);
+    state = applyStreamEvent(state, {
+      type: 'turn_failed',
+      sessionId: 's1',
+      turnId: 't1',
+      timestamp: TS,
+      error: 'boom',
+    });
+    expect(state.mcpApprovals[0]?.status).toBe('cancelled');
+  });
+});

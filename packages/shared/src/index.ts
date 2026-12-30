@@ -1,4 +1,5 @@
 export * from './schemas/api-keys.js';
+export * from './schemas/mcp-approvals.js';
 export * from './schemas/mcp-keys.js';
 export * from './schemas/mcp-oauth-clients.js';
 export * from './schemas/domain.js';

@@ -185,6 +185,11 @@ export interface SessionOrchestratorOptions {
   customSkillStore?: CustomSkillStore;
   /** User-configured MCP server registry resolved per turn (optional). */
   mcpServerStore?: McpServerStore;
+  /**
+   * Invoked after a turn is cancelled so pending MCP tool-call approvals for
+   * the session can be cancelled too (the waiting runner proxy is gone).
+   */
+  onTurnCancelled?: (sessionId: string) => Promise<void>;
   /** Persistent memory store used to build per-turn memory context (optional). */
   memoryStore?: MemoryStore;
   /** HMAC secret for signing scoped memory turn tokens handed to the runner MCP server. */
@@ -1464,6 +1469,12 @@ export class SessionOrchestrator {
           : { status: 'idle' },
       )) ?? existing;
 
+    // Cancel any MCP tool-call approvals parked for this session: the runner
+    // proxy waiting on them is being torn down with the turn.
+    if (this.deps.onTurnCancelled) {
+      await this.deps.onTurnCancelled(sessionId).catch(() => undefined);
+    }
+
     this.deps.eventBus.publish(sessionId, {
       type: 'turn_cancelled',
       sessionId,
@@ -2464,7 +2475,7 @@ export class SessionOrchestrator {
         new Set([...(project?.homelabNamespaces ?? []), ...(repo?.homelabNamespaces ?? [])]),
       );
 
-      const memoryContext = await this.buildTurnMemoryContext(session, work.turnId, now);
+      let memoryContext = await this.buildTurnMemoryContext(session, work.turnId, now);
       const skillContext = await this.buildTurnSkillContext(
         session.projectId ?? null,
         work.invokedCustomSkillId ?? null,
@@ -2474,6 +2485,43 @@ export class SessionOrchestrator {
             planMode: !isAutopilotMode(session.mode),
           })
         : [];
+
+      // The runner's MCP approval proxy authenticates against
+      // `/api/runner/mcp-approvals/*` with a scoped per-turn HMAC token.
+      // Guarantee one exists whenever a gated MCP server is attached, even
+      // when the memory context is unavailable (fail-closed otherwise).
+      const hasGatedMcpServers = mcpServers.some(
+        (spec) => (spec.approvalMode ?? 'off') !== 'off',
+      );
+      if (
+        hasGatedMcpServers &&
+        !memoryContext?.turnToken &&
+        this.deps.memoryTurnTokenSecret
+      ) {
+        const approvalTurnToken = createMemoryTurnToken(
+          this.deps.memoryTurnTokenSecret,
+          {
+            sessionId: session.id,
+            projectId: session.projectId ?? null,
+            turnId: work.turnId,
+          },
+          {
+            nowMs: now.getTime(),
+            ...(this.deps.memoryTurnTokenTtlMs !== undefined
+              ? { ttlMs: this.deps.memoryTurnTokenTtlMs }
+              : {}),
+          },
+        );
+        memoryContext = memoryContext
+          ? { ...memoryContext, turnToken: approvalTurnToken }
+          : {
+              enabled: false,
+              projectId: session.projectId ?? null,
+              promptBlock: null,
+              apiBaseUrl: null,
+              turnToken: approvalTurnToken,
+            };
+      }
 
       if (isCancelled()) {
         return 'cancelled';

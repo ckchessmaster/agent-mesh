@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { McpApprovalCard } from './McpApprovalCard';
 import { describe, expect, it, vi } from 'vitest';
 import type {
   CliAuthStatusResponse,
@@ -5847,6 +5849,8 @@ describe('MCP servers UI', () => {
     url: null,
     enabled: true,
     allowInPlanMode: false,
+    approvalMode: 'off',
+    toolPolicies: [],
     allowDelegation: false,
     delegatedAllowedTools: [],
     delegatedToolPrefix: null,
@@ -6144,5 +6148,46 @@ describe('MCP servers UI', () => {
       allowedProjectIds: null,
       allowedGroups: ['legacy-mcp-users'],
     });
+  });
+});
+
+describe('McpApprovalCard (SSR render)', () => {
+  const pendingApproval = {
+    requestId: 'req-1',
+    turnId: 't1',
+    serverId: 'srv-1',
+    serverName: 'github-mcp',
+    toolName: 'create_issue',
+    argsHash: 'a'.repeat(64),
+    redactedArgs: { title: 'Hello', api_key: '***redacted***' },
+    status: 'pending' as const,
+    expiresAt: new Date(Date.now() + 600_000).toISOString(),
+    timestamp: '2026-12-30T00:00:00.000Z',
+  };
+
+  it('renders the pending card with all four decision actions', () => {
+    const html = renderToStaticMarkup(
+      createElement(McpApprovalCard, { approval: pendingApproval, onDecide: () => {} }),
+    );
+    expect(html).toContain('MCP approval required');
+    expect(html).toContain('github-mcp');
+    expect(html).toContain('create_issue');
+    expect(html).toContain('Approve once');
+    expect(html).toContain('Approve for this session');
+    expect(html).toContain('Always approve');
+    expect(html).toContain('Deny');
+    // Secret-redacted args are shown, never raw values.
+    expect(html).toContain('***redacted***');
+  });
+
+  it('renders a resolved card without action buttons', () => {
+    const html = renderToStaticMarkup(
+      createElement(McpApprovalCard, {
+        approval: { ...pendingApproval, status: 'approved' as const, decision: 'approve_once' as const },
+      }),
+    );
+    expect(html).toContain('Approved');
+    expect(html).not.toContain('Approve once');
+    expect(html).not.toContain('Send denial');
   });
 });

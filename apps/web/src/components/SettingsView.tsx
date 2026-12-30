@@ -39,6 +39,13 @@ export const FIELD_META: Record<SystemSettingKey, FieldMeta> = {
   turnInactivityTimeoutMs: { label: 'Turn inactivity timeout', kind: 'int', unit: 'ms' },
   turnMaxWallClockMs: { label: 'Turn wall-clock cap', kind: 'int', unit: 'ms' },
   handoffMaxBytes: { label: 'Handoff brief budget', kind: 'int', unit: 'bytes' },
+  mcpApprovalTimeoutMs: {
+    label: 'MCP approval wait timeout',
+    kind: 'int',
+    unit: 'ms',
+    description:
+      'How long a gated MCP tool call waits for your approval before it fails closed.',
+  },
   memoryPromptBudgetChars: { label: 'Memory prompt budget', kind: 'int', description: 'Characters injected per turn' },
   memoryPromptMaxItems: { label: 'Memory prompt max items', kind: 'int' },
   securityAuditIntervalMs: {

@@ -1,0 +1,408 @@
+import { createHash } from 'node:crypto';
+import { describe, expect, it } from 'vitest';
+import { canonicalizeMcpArgsJson } from '@agentmesh/shared';
+import {
+  McpApprovalProxy,
+  type ApprovalApiRecord,
+  type McpApprovalApiClient,
+  type McpApprovalProxyConfig,
+  type UpstreamMcpClient,
+  type UpstreamToolDefinition,
+  type UpstreamToolResult,
+  computeProxyArgsHash,
+  parseMcpApprovalProxyCliArgs,
+  parseMcpApprovalProxyConfig,
+} from './approval-proxy.js';
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+function baseConfig(overrides: Partial<McpApprovalProxyConfig> = {}): McpApprovalProxyConfig {
+  return {
+    version: 1,
+    serverId: 'srv-1',
+    serverName: 'github-mcp',
+    approvalMode: 'gate_writes',
+    toolPolicies: [],
+    planMode: false,
+    allowInPlanMode: false,
+    upstream: { transport: 'stdio', command: 'npx', args: ['-y', 'fake-mcp'] },
+    apiBaseUrl: 'https://mesh.example.com',
+    turnToken: 'turn-token',
+    sessionId: 'sess-1',
+    turnId: 'turn-1',
+    ...overrides,
+  };
+}
+
+class FakeUpstream implements UpstreamMcpClient {
+  calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  tools: UpstreamToolDefinition[] = [
+    { name: 'read_file', description: 'Read a file' },
+    { name: 'write_file', description: 'Write a file' },
+    { name: 'danger_tool', description: 'Dangerous' },
+  ];
+  initialized = false;
+  closed = false;
+  failNextCall = false;
+
+  async initialize(): Promise<void> {
+    this.initialized = true;
+  }
+  async listTools(): Promise<UpstreamToolDefinition[]> {
+    return this.tools;
+  }
+  async callTool(name: string, args: Record<string, unknown>): Promise<UpstreamToolResult> {
+    this.calls.push({ name, args });
+    if (this.failNextCall) {
+      throw new Error('upstream boom');
+    }
+    return { content: [{ type: 'text', text: `ok:${name}` }] };
+  }
+  async close(): Promise<void> {
+    this.closed = true;
+  }
+}
+
+class FakeApprovalApi implements McpApprovalApiClient {
+  created: Array<{ toolName: string; argsHash: string; args: unknown }> = [];
+  outcomes: Array<{ id: string; outcome: string }> = [];
+  /** Scripted responses: one per create() call; last one repeats. */
+  responses: ApprovalApiRecord[] = [];
+  waitScript: Array<'approved' | 'denied' | 'expired' | 'pending-timeout'> = [];
+
+  private makeRecord(id: string, status: ApprovalApiRecord['status'], argsHash: string): ApprovalApiRecord {
+    return {
+      id,
+      status,
+      decision: status === 'approved' ? 'approve_once' : status === 'denied' ? 'deny' : null,
+      reason: status === 'denied' ? 'too risky' : null,
+      argsHash,
+      expiresAt: new Date(Date.now() + 600_000).toISOString(),
+    };
+  }
+
+  async create(input: {
+    serverId: string;
+    serverName: string;
+    toolName: string;
+    args: unknown;
+    argsHash: string;
+  }): Promise<ApprovalApiRecord> {
+    this.created.push({ toolName: input.toolName, argsHash: input.argsHash, args: input.args });
+    const scripted = this.responses.shift();
+    if (scripted) return scripted;
+    return this.makeRecord(`req-${this.created.length}`, 'pending', input.argsHash);
+  }
+
+  async wait(id: string): Promise<ApprovalApiRecord | null> {
+    const script = this.waitScript.shift() ?? 'pending-timeout';
+    const argsHash =
+      this.created.find((c) => c.toolName)?.argsHash ?? 'x'.repeat(64);
+    if (script === 'pending-timeout') {
+      // Simulate the proxy's deadline by returning the record as-is; the
+      // proxy loop exits via its deadline check against expiresAt. Tests that
+      // need expiry set expiresAt in the past through `responses`.
+      return this.makeRecord(id, 'pending', argsHash);
+    }
+    return this.makeRecord(id, script, argsHash);
+  }
+
+  async outcome(id: string, outcome: 'ok' | 'tool_error' | 'upstream_error'): Promise<void> {
+    this.outcomes.push({ id, outcome });
+  }
+}
+
+function makeProxy(
+  config: McpApprovalProxyConfig,
+  upstream: FakeUpstream = new FakeUpstream(),
+  approvalApi: FakeApprovalApi = new FakeApprovalApi(),
+) {
+  const proxy = new McpApprovalProxy({
+    config,
+    createUpstream: () => upstream,
+    approvalApi,
+  });
+  return { proxy, upstream, approvalApi };
+}
+
+function expectToolError(result: UpstreamToolResult, pattern: RegExp): void {
+  expect(result.isError).toBe(true);
+  const text = JSON.stringify(result.content);
+  expect(text).toMatch(pattern);
+}
+
+// ---------------------------------------------------------------------------
+// CLI + config parsing
+// ---------------------------------------------------------------------------
+
+describe('parseMcpApprovalProxyCliArgs', () => {
+  it('reads --config-file from argv', () => {
+    expect(parseMcpApprovalProxyCliArgs(['--mcp-approval-proxy', '--config-file', '/tmp/c.json'])).toEqual({
+      configFilePath: '/tmp/c.json',
+    });
+    expect(parseMcpApprovalProxyCliArgs(['--config-file=/tmp/eq.json'])).toEqual({
+      configFilePath: '/tmp/eq.json',
+    });
+  });
+
+  it('falls back to the env var and throws when absent', () => {
+    expect(parseMcpApprovalProxyCliArgs([], { AGENTMESH_MCP_APPROVAL_CONFIG: '/tmp/env.json' })).toEqual({
+      configFilePath: '/tmp/env.json',
+    });
+    expect(() => parseMcpApprovalProxyCliArgs([], {})).toThrow(/config-file/i);
+  });
+});
+
+describe('parseMcpApprovalProxyConfig', () => {
+  it('accepts a valid stdio config', () => {
+    const config = parseMcpApprovalProxyConfig({
+      version: 1,
+      serverId: 'srv-1',
+      serverName: 'gh',
+      approvalMode: 'gate_writes',
+      toolPolicies: [{ name: 'read_file', policy: 'read' }],
+      planMode: false,
+      allowInPlanMode: true,
+      upstream: { transport: 'stdio', command: 'npx', args: ['a'], env: { K: 'v' } },
+      apiBaseUrl: 'https://x',
+      turnToken: 't',
+      sessionId: 's',
+      turnId: 't',
+    });
+    expect(config.upstream.command).toBe('npx');
+    expect(config.toolPolicies).toEqual([{ name: 'read_file', policy: 'read' }]);
+  });
+
+  it('rejects invalid modes, missing commands, and bad remotes', () => {
+    expect(() =>
+      parseMcpApprovalProxyConfig({
+        serverId: 's',
+        serverName: 'n',
+        approvalMode: 'gate_everything',
+        upstream: { transport: 'stdio', command: 'npx' },
+      }),
+    ).toThrow(/approvalMode/i);
+    expect(() =>
+      parseMcpApprovalProxyConfig({
+        serverId: 's',
+        serverName: 'n',
+        approvalMode: 'off',
+        upstream: { transport: 'stdio' },
+      }),
+    ).toThrow(/command/i);
+    expect(() =>
+      parseMcpApprovalProxyConfig({
+        serverId: 's',
+        serverName: 'n',
+        approvalMode: 'off',
+        upstream: { transport: 'http' },
+      }),
+    ).toThrow(/url/i);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Hash binding
+// ---------------------------------------------------------------------------
+
+describe('computeProxyArgsHash', () => {
+  it('matches the server-side canonical hash (sorted keys, sha256 hex)', () => {
+    const args = { b: 1, a: { d: [1, 2], c: 'x' } };
+    const expected = createHash('sha256')
+      .update(canonicalizeMcpArgsJson(args), 'utf8')
+      .digest('hex');
+    expect(computeProxyArgsHash(args)).toBe(expected);
+    // Key order must not change the hash.
+    expect(computeProxyArgsHash({ a: { c: 'x', d: [1, 2] }, b: 1 })).toBe(expected);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Gating behavior
+// ---------------------------------------------------------------------------
+
+describe('McpApprovalProxy gating', () => {
+  it('forwards read-classified tools without approval', async () => {
+    const { proxy, upstream, approvalApi } = makeProxy(
+      baseConfig({ toolPolicies: [{ name: 'read_file', policy: 'read' }] }),
+    );
+    const result = await proxy.callTool('read_file', { path: '/tmp/a' });
+    expect(result.isError).toBeUndefined();
+    expect(upstream.calls).toEqual([{ name: 'read_file', args: { path: '/tmp/a' } }]);
+    expect(approvalApi.created).toHaveLength(0);
+  });
+
+  it('gates unclassified tools under gate_writes (fail closed)', async () => {
+    const { proxy, upstream, approvalApi } = makeProxy(baseConfig());
+    // waitScript approves on the first poll.
+    approvalApi.waitScript = ['approved'];
+    const result = await proxy.callTool('write_file', { path: '/tmp/b' });
+    expect(approvalApi.created).toHaveLength(1);
+    expect(approvalApi.created[0]?.toolName).toBe('write_file');
+    expect(result.isError).toBeUndefined();
+    expect(upstream.calls).toHaveLength(1);
+    expect(approvalApi.outcomes).toEqual([{ id: expect.any(String), outcome: 'ok' }]);
+  });
+
+  it('blocks deny-listed tools and never contacts upstream or the API', async () => {
+    const { proxy, upstream, approvalApi } = makeProxy(
+      baseConfig({ toolPolicies: [{ name: 'danger_tool', policy: 'deny' }] }),
+    );
+    const result = await proxy.callTool('danger_tool', {});
+    expectToolError(result, /blocked by policy/i);
+    expect(upstream.calls).toHaveLength(0);
+    expect(approvalApi.created).toHaveLength(0);
+  });
+
+  it('returns a denial tool result when the user denies', async () => {
+    const { proxy, upstream, approvalApi } = makeProxy(baseConfig());
+    approvalApi.waitScript = ['denied'];
+    const result = await proxy.callTool('write_file', {});
+    expectToolError(result, /Denied by user/i);
+    expectToolError(result, /too risky/i);
+    expect(upstream.calls).toHaveLength(0);
+    expect(approvalApi.outcomes).toHaveLength(0);
+  });
+
+  it('fails closed when the approval expires undecided', async () => {
+    const { proxy, upstream, approvalApi } = makeProxy(baseConfig());
+    // Server says expired immediately.
+    approvalApi.responses = [
+      {
+        id: 'req-expired',
+        status: 'expired',
+        decision: null,
+        reason: null,
+        argsHash: 'x'.repeat(64),
+        expiresAt: new Date(Date.now() - 1_000).toISOString(),
+      },
+    ];
+    const result = await proxy.callTool('write_file', {});
+    expectToolError(result, /expired/i);
+    expect(upstream.calls).toHaveLength(0);
+  });
+
+  it('fails closed on args-hash mismatch (never forwards tampered args)', async () => {
+    const { proxy, upstream, approvalApi } = makeProxy(baseConfig());
+    approvalApi.responses = [
+      {
+        id: 'req-mismatch',
+        status: 'approved',
+        decision: 'approve_once',
+        reason: null,
+        argsHash: 'f'.repeat(64), // different from the real args hash
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+      },
+    ];
+    const result = await proxy.callTool('write_file', { path: '/tmp/c' });
+    expectToolError(result, /hash mismatch/i);
+    expect(upstream.calls).toHaveLength(0);
+  });
+
+  it('fails closed when no turn credentials are staged', async () => {
+    const upstream = new FakeUpstream();
+    // No approvalApi injected + empty credentials => the proxy must build no
+    // API client and deny gated calls outright.
+    const proxy = new McpApprovalProxy({
+      config: baseConfig({
+        apiBaseUrl: '',
+        turnToken: '',
+        toolPolicies: [{ name: 'read_file', policy: 'read' }],
+      }),
+      createUpstream: () => upstream,
+    });
+    const result = await proxy.callTool('write_file', {});
+    expectToolError(result, /approval gate is unavailable/i);
+    expect(upstream.calls).toHaveLength(0);
+    // Reads still work without credentials.
+    const read = await proxy.callTool('read_file', { path: '/x' });
+    expect(read.isError).toBeUndefined();
+  });
+
+  it('reports upstream failures as tool errors with an upstream_error outcome', async () => {
+    const { proxy, upstream, approvalApi } = makeProxy(baseConfig());
+    approvalApi.responses = [
+      {
+        id: 'req-ok',
+        status: 'approved',
+        decision: 'approve_once',
+        reason: null,
+        argsHash: computeProxyArgsHash({ path: '/tmp/d' }),
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+      },
+    ];
+    upstream.failNextCall = true;
+    const result = await proxy.callTool('write_file', { path: '/tmp/d' });
+    expectToolError(result, /upstream boom/i);
+    expect(approvalApi.outcomes).toEqual([{ id: 'req-ok', outcome: 'upstream_error' }]);
+  });
+
+  it('gate_all requires approval even for read-classified tools', async () => {
+    const { proxy, upstream, approvalApi } = makeProxy(
+      baseConfig({
+        approvalMode: 'gate_all',
+        toolPolicies: [{ name: 'read_file', policy: 'read' }],
+      }),
+    );
+    approvalApi.waitScript = ['approved'];
+    await proxy.callTool('read_file', { path: '/tmp/e' });
+    expect(approvalApi.created).toHaveLength(1);
+    expect(upstream.calls).toHaveLength(1);
+  });
+
+  it('Plan Mode auto-runs reads and blocks writes with Autopilot guidance', async () => {
+    const { proxy, upstream, approvalApi } = makeProxy(
+      baseConfig({
+        planMode: true,
+        allowInPlanMode: true,
+        toolPolicies: [{ name: 'read_file', policy: 'read' }],
+      }),
+    );
+    const read = await proxy.callTool('read_file', { path: '/tmp/f' });
+    expect(read.isError).toBeUndefined();
+
+    const write = await proxy.callTool('write_file', {});
+    expectToolError(write, /Plan Mode is read-only/i);
+    expectToolError(write, /Autopilot/i);
+
+    const unclassified = await proxy.callTool('unknown_tool', {});
+    expectToolError(unclassified, /Plan Mode is read-only/i);
+
+    expect(approvalApi.created).toHaveLength(0);
+    expect(upstream.calls).toEqual([{ name: 'read_file', args: { path: '/tmp/f' } }]);
+  });
+
+  it('Plan Mode blocks everything when the server did not opt in', async () => {
+    const { proxy, upstream } = makeProxy(
+      baseConfig({ planMode: true, allowInPlanMode: false }),
+    );
+    const result = await proxy.callTool('read_file', {});
+    expectToolError(result, /Plan Mode is read-only/i);
+    expect(upstream.calls).toHaveLength(0);
+  });
+
+  it('hides deny-listed tools from tools/list', async () => {
+    const { proxy } = makeProxy(
+      baseConfig({ toolPolicies: [{ name: 'danger_tool', policy: 'deny' }] }),
+    );
+    const response = await proxy.handleRequest({
+      id: 1,
+      method: 'tools/list',
+      params: {},
+    });
+    const tools = (response?.result as { tools: UpstreamToolDefinition[] }).tools;
+    expect(tools.map((t) => t.name)).toEqual(['read_file', 'write_file']);
+  });
+
+  it('answers initialize and ping like a normal MCP server', async () => {
+    const { proxy } = makeProxy(baseConfig());
+    const init = await proxy.handleRequest({ id: 1, method: 'initialize', params: {} });
+    expect((init?.result as { serverInfo: { name: string } }).serverInfo.name).toBe('github-mcp');
+    const ping = await proxy.handleRequest({ id: 2, method: 'ping' });
+    expect(ping?.result).toEqual({});
+    const notification = await proxy.handleRequest({ method: 'notifications/initialized' });
+    expect(notification).toBeNull();
+  });
+});

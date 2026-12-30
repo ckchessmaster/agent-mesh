@@ -1195,6 +1195,39 @@ export class ApiClient {
     );
   }
 
+  // ---- MCP approval gates ----
+
+  /** Records a user decision on a pending MCP tool-call approval. */
+  decideMcpApproval(
+    id: string,
+    input: {
+      decision: import('@agentmesh/shared').McpApprovalDecision;
+      reason?: string;
+    },
+  ): Promise<import('@agentmesh/shared').McpApprovalRequestDto> {
+    return this.request<{ approval: import('@agentmesh/shared').McpApprovalRequestDto }>(
+      `/api/mcp-approvals/${encodeURIComponent(id)}/decide`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    ).then((res) => res.approval);
+  }
+
+  /** Lists MCP approval requests (audit tab), optionally per session. */
+  listMcpApprovals(opts?: {
+    sessionId?: string;
+    limit?: number;
+  }): Promise<import('@agentmesh/shared').McpApprovalRequestDto[]> {
+    const params = new URLSearchParams();
+    if (opts?.sessionId) params.set('sessionId', opts.sessionId);
+    if (opts?.limit) params.set('limit', String(opts.limit));
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    return this.request<{ approvals: import('@agentmesh/shared').McpApprovalRequestDto[] }>(
+      `/api/mcp-approvals${qs}`,
+    ).then((res) => res.approvals);
+  }
+
   // ---- Memories ----
 
   async listMemories(filters: MemoryFilters = {}): Promise<MemoryListResponse> {

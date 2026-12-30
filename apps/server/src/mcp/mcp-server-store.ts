@@ -6,9 +6,11 @@ import {
   validateMcpServerUrl,
   type CreateMcpServerInput,
   type DelegatedAllowedTool,
+  type McpApprovalMode,
   type McpServerDto,
   type McpServerEntryDto,
   type McpServerEntryKind,
+  type McpToolPolicyEntry,
   type McpTransport,
   type TurnMcpServerSpec,
   type UpdateMcpServerInput,
@@ -173,6 +175,8 @@ function serverRowToDto(
     url: row.url,
     enabled: row.enabled,
     allowInPlanMode: row.allowInPlanMode,
+    approvalMode: row.approvalMode ?? 'off',
+    toolPolicies: row.toolPolicies ?? [],
     allowDelegation: row.allowDelegation ?? false,
     delegatedAllowedTools: row.delegatedAllowedTools ?? [],
     delegatedToolPrefix: row.delegatedToolPrefix ?? null,
@@ -337,6 +341,24 @@ function normalizeDelegatedToolPrefix(raw: string | null | undefined): string | 
   return trimmed;
 }
 
+/**
+ * Normalizes per-tool approval policies: trims names, drops blanks, and
+ * dedupes by name (last occurrence wins). Keeps stored policy lists stable
+ * regardless of input ordering.
+ */
+export function normalizeToolPolicies(
+  policies: ReadonlyArray<{ name: string; policy: 'read' | 'write' | 'deny' }> | undefined,
+): McpToolPolicyEntry[] {
+  if (!policies || policies.length === 0) return [];
+  const byName = new Map<string, McpToolPolicyEntry>();
+  for (const entry of policies) {
+    const name = entry.name.trim();
+    if (!name) continue;
+    byName.set(name, { name, policy: entry.policy });
+  }
+  return Array.from(byName.values());
+}
+
 function entriesToDelegationSpec(
   row: McpServerRow,
   entries: readonly McpServerEntryRow[],
@@ -379,6 +401,8 @@ interface MergedServerState {
   url: string | null;
   enabled: boolean;
   allowInPlanMode: boolean;
+  approvalMode: McpApprovalMode;
+  toolPolicies: McpToolPolicyEntry[];
   allowDelegation: boolean;
   delegatedAllowedTools: DelegatedAllowedTool[];
   delegatedToolPrefix: string | null;
@@ -398,6 +422,11 @@ function mergeServerState(
     url: input.url !== undefined ? input.url?.trim() || null : existing.url,
     enabled: input.enabled ?? existing.enabled,
     allowInPlanMode: input.allowInPlanMode ?? existing.allowInPlanMode,
+    approvalMode: input.approvalMode ?? existing.approvalMode ?? 'off',
+    toolPolicies:
+      input.toolPolicies !== undefined
+        ? normalizeToolPolicies(input.toolPolicies)
+        : existing.toolPolicies ?? [],
     allowDelegation: input.allowDelegation ?? existing.allowDelegation ?? false,
     delegatedAllowedTools:
       input.delegatedAllowedTools !== undefined
@@ -471,7 +500,22 @@ function entriesToSpec(
           ...(Object.keys(env).length > 0 ? { env } : {}),
         }),
     allowInPlanMode: row.allowInPlanMode,
+    // Approval-gate metadata: the runner stages gated servers behind its
+    // built-in approval proxy using these fields. `planMode` is stamped per
+    // turn by `withPlanMode()` at dispatch resolution.
+    serverId: row.id,
+    approvalMode: row.approvalMode ?? 'off',
+    toolPolicies: row.toolPolicies ?? [],
+    planMode: false,
   };
+}
+
+/**
+ * Stamps the turn's Plan Mode flag onto a resolved spec so the runner's
+ * approval proxy can enforce read-only behavior for gated servers.
+ */
+function withPlanMode(spec: TurnMcpServerSpec, planMode: boolean): TurnMcpServerSpec {
+  return { ...spec, planMode };
 }
 
 // ---------------------------------------------------------------------------
@@ -580,6 +624,8 @@ export class DrizzleMcpServerStore implements McpServerStore {
           url,
           enabled: input.enabled ?? true,
           allowInPlanMode: input.allowInPlanMode ?? false,
+          approvalMode: input.approvalMode ?? 'off',
+          toolPolicies: normalizeToolPolicies(input.toolPolicies),
           allowDelegation,
           delegatedAllowedTools,
           delegatedToolPrefix,
@@ -646,6 +692,8 @@ export class DrizzleMcpServerStore implements McpServerStore {
             url: merged.url,
             enabled: merged.enabled,
             allowInPlanMode: merged.allowInPlanMode,
+            approvalMode: merged.approvalMode,
+            toolPolicies: merged.toolPolicies,
             allowDelegation: merged.transport === 'http' ? merged.allowDelegation : false,
             delegatedAllowedTools:
               merged.transport === 'http' ? merged.delegatedAllowedTools : [],
@@ -737,7 +785,12 @@ export class DrizzleMcpServerStore implements McpServerStore {
 
     return resolved
       .sort((a, b) => a.name.localeCompare(b.name))
-      .map((row) => entriesToSpec(row, entriesByServer.get(row.id) ?? [], this.masterKey));
+      .map((row) =>
+        withPlanMode(
+          entriesToSpec(row, entriesByServer.get(row.id) ?? [], this.masterKey),
+          opts.planMode,
+        ),
+      );
   }
 
   async resolveSpecForTest(id: string): Promise<TurnMcpServerSpec | null> {
@@ -1013,6 +1066,8 @@ export class InMemoryMcpServerStore implements McpServerStore {
       url,
       enabled: input.enabled ?? true,
       allowInPlanMode: input.allowInPlanMode ?? false,
+      approvalMode: input.approvalMode ?? 'off',
+      toolPolicies: normalizeToolPolicies(input.toolPolicies),
       allowDelegation,
       delegatedAllowedTools,
       delegatedToolPrefix,
@@ -1090,6 +1145,8 @@ export class InMemoryMcpServerStore implements McpServerStore {
       url: merged.url,
       enabled: merged.enabled,
       allowInPlanMode: merged.allowInPlanMode,
+      approvalMode: merged.approvalMode,
+      toolPolicies: merged.toolPolicies,
       allowDelegation: merged.transport === 'http' ? merged.allowDelegation : false,
       delegatedAllowedTools:
         merged.transport === 'http' ? merged.delegatedAllowedTools : [],
@@ -1127,7 +1184,7 @@ export class InMemoryMcpServerStore implements McpServerStore {
     return Array.from(byName.values())
       .filter((s) => (opts.planMode ? s.row.allowInPlanMode : true))
       .sort((a, b) => a.row.name.localeCompare(b.row.name))
-      .map((s) => entriesToSpec(s.row, s.entries, this.masterKey));
+      .map((s) => withPlanMode(entriesToSpec(s.row, s.entries, this.masterKey), opts.planMode));
   }
 
   async resolveSpecForTest(id: string): Promise<TurnMcpServerSpec | null> {
@@ -1218,6 +1275,8 @@ export class InMemoryMcpServerStore implements McpServerStore {
       url: row.url,
       enabled: row.enabled,
       allowInPlanMode: row.allowInPlanMode,
+      approvalMode: row.approvalMode ?? 'off',
+      toolPolicies: row.toolPolicies ?? [],
       allowDelegation: row.allowDelegation ?? false,
       delegatedAllowedTools: row.delegatedAllowedTools ?? [],
       delegatedToolPrefix: row.delegatedToolPrefix ?? null,

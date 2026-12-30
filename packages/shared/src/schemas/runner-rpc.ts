@@ -7,7 +7,10 @@ import {
   DEFAULT_POOLED_RUNNER_PRIORITY,
   HarnessTypeSchema,
   HarvestedSkillCandidateSchema,
+  McpApprovalModeSchema,
   McpServerToolInfoSchema,
+  McpToolPolicyEntrySchema,
+  MCP_TOOL_POLICY_MAX_ENTRIES,
   ProviderHealthStateSchema,
   ProviderHttpTimeoutMsSchema,
   ProviderQuotaSnapshotSchema,
@@ -1412,6 +1415,17 @@ export const TurnMcpServerSpecSchema = z.object({
   headers: z.record(z.string(), z.string()).optional(),
   /** When false, the server is filtered out of read-only Plan Mode turns. */
   allowInPlanMode: z.boolean().default(false),
+  /** Stable id of the persisted MCP server row (needed for approval grants). */
+  serverId: z.string().min(1).optional(),
+  /** Approval gating mode for agent-turn tool calls from this server. */
+  approvalMode: McpApprovalModeSchema.default('off'),
+  /** Per-tool read/write/deny policies applied when gating is enabled. */
+  toolPolicies: z
+    .array(McpToolPolicyEntrySchema)
+    .max(MCP_TOOL_POLICY_MAX_ENTRIES)
+    .default([]),
+  /** True when the turn runs in read-only Plan Mode (`grill_me`). */
+  planMode: z.boolean().default(false),
 });
 export type TurnMcpServerSpec = z.infer<typeof TurnMcpServerSpecSchema>;
 
