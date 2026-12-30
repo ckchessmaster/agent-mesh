@@ -2,12 +2,16 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { MobileBottomNav } from '../components/MobileBottomNav';
 import { DashboardView } from '../components/dashboard/DashboardView';
-import { DashboardAnalyticsTab } from '../components/dashboard/DashboardAnalyticsTab';
+import {
+  DashboardAnalyticsContent,
+  DashboardAnalyticsTab,
+} from '../components/dashboard/DashboardAnalyticsTab';
 import { ReadyToShipSection } from '../components/dashboard/ReadyToShipSection';
 import { ActiveSessionsSection } from '../components/dashboard/ActiveSessionsSection';
 import type {
   DashboardActiveSession,
   DashboardActiveShip,
+  DashboardAnalyticsResponse,
   DashboardReadyToShipSession,
 } from '../api/types';
 
@@ -334,5 +338,252 @@ describe('ActiveSessionsSection SSR', () => {
     );
     expect(html).toContain('data-testid="active-sessions-empty"');
     expect(html).toContain('No active sessions right now.');
+  });
+});
+
+function makeAnalyticsResponse(
+  overrides: Partial<DashboardAnalyticsResponse> = {},
+): DashboardAnalyticsResponse {
+  const emptyPhase = { turns: 0, successRate: null, successTurns: 0 };
+  return {
+    range: '7d',
+    projectId: null,
+    since: '2026-12-23T00:00:00.000Z',
+    until: '2026-12-30T00:00:00.000Z',
+    kpis: {
+      totalTurns: 10,
+      localOffloadPct: 40,
+      localOffloadDeltaPts: 5,
+      firstPassCiRate: 80,
+      firstPassReviewRate: 50,
+      fallbackCount: 1,
+      fallbackBreakdown: {
+        timeout: 1,
+        rate_limit: 0,
+        crash: 0,
+        runner_disconnect: 0,
+        auth_failure: 0,
+        context_overflow: 0,
+        other: 0,
+      },
+      medianTurnMs: 1200,
+      meteredCostUsd: 0.25,
+      meteredTurns: 2,
+    },
+    costTierByPhase: [
+      {
+        bucket: 'grill_plan',
+        label: 'Grill / Plan',
+        localTurns: 1,
+        subscriptionTurns: 0,
+        meteredTurns: 0,
+        localTokens: 100,
+        subscriptionTokens: 0,
+        meteredTokens: 0,
+        meteredCostUsd: 0,
+      },
+      {
+        bucket: 'implement',
+        label: 'Implement',
+        localTurns: 3,
+        subscriptionTurns: 2,
+        meteredTurns: 2,
+        localTokens: 300,
+        subscriptionTokens: 200,
+        meteredTokens: 250,
+        meteredCostUsd: 0.25,
+      },
+      {
+        bucket: 'review',
+        label: 'Review',
+        localTurns: 0,
+        subscriptionTurns: 1,
+        meteredTurns: 0,
+        localTokens: 0,
+        subscriptionTokens: 100,
+        meteredTokens: 0,
+        meteredCostUsd: 0,
+      },
+      {
+        bucket: 'ci_fix',
+        label: 'CI Fix',
+        localTurns: 0,
+        subscriptionTurns: 0,
+        meteredTurns: 0,
+        localTokens: 0,
+        subscriptionTokens: 0,
+        meteredTokens: 0,
+        meteredCostUsd: 0,
+      },
+    ],
+    reliability: {
+      byProvider: [
+        {
+          providerId: 'prov-1',
+          name: 'Local Strata',
+          harnessType: null,
+          costTier: 'local',
+          turns: 4,
+          successTurns: 4,
+          successRate: 100,
+          failovers: 0,
+          timeouts: 0,
+          rateLimits: 0,
+          crashes: 0,
+          runnerDisconnects: 0,
+        },
+      ],
+      fallbackCauses: {
+        timeout: 1,
+        rate_limit: 0,
+        crash: 0,
+        runner_disconnect: 0,
+        auth_failure: 0,
+        context_overflow: 0,
+        other: 0,
+      },
+    },
+    speedBottlenecks: {
+      byModel: [
+        {
+          providerId: 'prov-1',
+          modelId: 'qwen-32b',
+          label: 'Qwen 32B',
+          costTier: 'local',
+          turns: 4,
+          medianMs: 1200,
+          p95Ms: 2400,
+        },
+      ],
+      phaseDurations: [],
+    },
+    shipQuality: {
+      totalShipRuns: 7,
+      mergedCount: 3,
+      failedCount: 1,
+      stalledCount: 0,
+      cancelledCount: 0,
+      firstPassCiRate: 80,
+      firstPassCiPassed: 4,
+      firstPassCiTotal: 5,
+      firstPassReviewRate: 50,
+      firstPassReviewPassed: 2,
+      firstPassReviewTotal: 4,
+      avgCiFixAttempts: 0.4,
+      avgReviewFixAttempts: 0.3,
+      mergeRate: 75,
+      statusBreakdown: [{ status: 'completed', count: 7 }],
+    },
+    modelMatrix: [
+      {
+        providerId: 'prov-1',
+        modelId: 'qwen-32b',
+        label: 'Qwen 32B',
+        costTier: 'local',
+        totalTurns: 3,
+        phases: {
+          grill_plan: emptyPhase,
+          implement: { turns: 2, successRate: 50, successTurns: 1 },
+          review: { turns: 1, successRate: 100, successTurns: 1 },
+          ci_fix: emptyPhase,
+        },
+        fallbackOutPct: 33.3,
+        failoverOutTurns: 1,
+        medianTurnMs: 1200,
+      },
+    ],
+    generatedAt: '2026-12-30T00:00:00.000Z',
+    ...overrides,
+  };
+}
+
+function renderAnalyticsContent(
+  data: DashboardAnalyticsResponse,
+): string {
+  return renderToStaticMarkup(
+    <DashboardAnalyticsContent data={data} range="7d" metric="turns" onMetricChange={vi.fn()} />,
+  );
+}
+
+describe('DashboardAnalyticsContent SSR', () => {
+  it('renders both first-pass KPI cards with sample-size tooltips', () => {
+    const html = renderAnalyticsContent(makeAnalyticsResponse());
+    expect(html).toContain('First-Pass CI Rate');
+    expect(html).toContain('First-Pass Review Rate');
+    expect(html).toContain('>80%<');
+    expect(html).toContain('>50%<');
+    expect(html).toContain(
+      'title="4 of 5 evaluated PRs passed CI with 0 automated CI fix attempts"',
+    );
+    expect(html).toContain(
+      'title="2 of 4 reviewed PRs passed review (approve/comment) with 0 review fix attempts"',
+    );
+    expect(html).toContain('title="% of non-cancelled turns served by local providers"');
+  });
+
+  it('renders ship quality first-pass cards and merge rate tooltips with exact counts', () => {
+    const html = renderAnalyticsContent(makeAnalyticsResponse());
+    expect(html).toContain('Ship Quality &amp; Autonomy');
+    expect(html).toContain('First-Pass CI');
+    expect(html).toContain('First-Pass Review');
+    expect(html).toContain('title="4 of 5 evaluated PRs"');
+    expect(html).toContain(
+      'title="2 of 4 reviewed PRs (approve/comment with 0 fix attempts)"',
+    );
+    expect(html).toContain(
+      'title="3 merged / (3 merged + 1 failed + 0 stalled)"',
+    );
+    expect(
+      html).toContain(
+        'Ship runs created in this range. First-Pass CI and First-Pass Review count evaluated runs only (skipped/unreviewed runs excluded).',
+      );
+  });
+
+  it('clarifies model capability matrix percentages with subtitles and cell tooltips', () => {
+    const html = renderAnalyticsContent(makeAnalyticsResponse());
+    expect(html).toContain('Turn completion rate by phase');
+    expect(html).toContain('not PR review or code quality');
+    expect(html).toContain('Turn completion by phase');
+    expect(html).toContain(
+      'title="Turn completion % during Implement (finished cleanly / total turns)"',
+    );
+    expect(html).toContain(
+      'title="Turn completion % during Grill/Plan (finished cleanly / total turns)"',
+    );
+    expect(html).toContain('1 of 2 turns completed cleanly');
+    expect(html).toContain('1 of 1 turns completed cleanly');
+    expect(html).toContain('failed over to another provider');
+    expect(html).toContain('1 of 3 turns failed over to another provider');
+  });
+
+  it('shows em-dash and no-data tooltips when no reviews or CI runs are evaluated', () => {
+    const data = makeAnalyticsResponse({
+      kpis: {
+        ...makeAnalyticsResponse().kpis,
+        firstPassCiRate: null,
+        firstPassReviewRate: null,
+      },
+      shipQuality: {
+        ...makeAnalyticsResponse().shipQuality,
+        firstPassCiRate: null,
+        firstPassCiPassed: 0,
+        firstPassCiTotal: 0,
+        firstPassReviewRate: null,
+        firstPassReviewPassed: 0,
+        firstPassReviewTotal: 0,
+      },
+    });
+    const html = renderAnalyticsContent(data);
+    expect(html).toContain('title="No CI-evaluated PRs in this range"');
+    expect(html).toContain('title="No PR reviews evaluated in this range"');
+    expect(html).toContain('>—<');
+    expect(html).not.toContain('NaN%');
+  });
+
+  it('explains reliability percentages measure execution reliability', () => {
+    const html = renderAnalyticsContent(makeAnalyticsResponse());
+    expect(html).toContain(
+      'Turn completion % per provider (excludes cancelled turns) — measures execution reliability, not code quality.',
+    );
   });
 });

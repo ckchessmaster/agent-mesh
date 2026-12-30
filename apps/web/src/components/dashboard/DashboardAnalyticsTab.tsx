@@ -16,6 +16,7 @@ import type {
   AnalyticsRange,
   CostTier,
   DashboardAnalyticsResponse,
+  ModelPhaseCell,
   ProjectDto,
 } from '../../api/types';
 import { formatDurationMs, formatTokens, formatUsd } from '../../utils/format';
@@ -54,6 +55,662 @@ function formatCellRate(rate: number | null, turns: number): string {
   return `${rate}%`;
 }
 
+function phaseCellTitle(cell: ModelPhaseCell): string | undefined {
+  if (cell.turns === 0) return undefined;
+  return `${cell.successTurns} of ${cell.turns} turns completed cleanly`;
+}
+
+const MATRIX_PHASE_COLUMNS: Array<{
+  key: 'grill_plan' | 'implement' | 'review' | 'ci_fix';
+  label: string;
+}> = [
+  { key: 'grill_plan', label: 'Grill/Plan' },
+  { key: 'implement', label: 'Implement' },
+  { key: 'review', label: 'Review' },
+  { key: 'ci_fix', label: 'CI Fix' },
+];
+
+export interface DashboardAnalyticsContentProps {
+  data: DashboardAnalyticsResponse;
+  range: AnalyticsRange;
+  metric: 'turns' | 'tokens';
+  onMetricChange: (metric: 'turns' | 'tokens') => void;
+}
+
+/**
+ * Presentational analytics body (KPI strip, reliability, speed, ship quality,
+ * and model capability matrix). Split out of {@link DashboardAnalyticsTab} so
+ * it can be rendered with fixture data in SSR tests.
+ */
+export function DashboardAnalyticsContent({
+  data,
+  range,
+  metric,
+  onMetricChange,
+}: DashboardAnalyticsContentProps) {
+  const kpis = data.kpis;
+  const maxModelP95 = Math.max(
+    1,
+    ...(data.speedBottlenecks.byModel.map((m) => m.p95Ms ?? m.medianMs ?? 0) ?? [1]),
+  );
+  const totalPhaseMs = (data.speedBottlenecks.phaseDurations ?? []).reduce(
+    (acc, p) => acc + p.totalMs,
+    0,
+  );
+
+  return (
+    <div className="space-y-4">
+      {/* Top KPI Strip */}
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-6">
+        <div
+          className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5"
+          title="% of non-cancelled turns served by local providers"
+        >
+          <div className="text-[11px] font-medium text-[var(--text-muted)]">
+            Local Offload Share
+          </div>
+          <div className="mt-1 flex items-baseline gap-2">
+            <span className="text-xl font-bold text-emerald-700 dark:text-emerald-400">
+              {kpis.localOffloadPct !== null ? `${kpis.localOffloadPct}%` : '—'}
+            </span>
+            {kpis.localOffloadDeltaPts !== null && (
+              <span
+                className={`inline-flex items-center gap-0.5 text-[11px] font-medium ${
+                  kpis.localOffloadDeltaPts >= 0
+                    ? 'text-emerald-700 dark:text-emerald-400'
+                    : 'text-amber-700 dark:text-amber-400'
+                }`}
+              >
+                {kpis.localOffloadDeltaPts >= 0 ? (
+                  <TrendingUp className="h-3 w-3" />
+                ) : (
+                  <TrendingDown className="h-3 w-3" />
+                )}
+                {kpis.localOffloadDeltaPts > 0 ? '+' : ''}
+                {kpis.localOffloadDeltaPts} pts
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div
+          className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5"
+          title={
+            data.shipQuality.firstPassCiTotal > 0
+              ? `${data.shipQuality.firstPassCiPassed} of ${data.shipQuality.firstPassCiTotal} evaluated PRs passed CI with 0 automated CI fix attempts`
+              : 'No CI-evaluated PRs in this range'
+          }
+        >
+          <div className="text-[11px] font-medium text-[var(--text-muted)]">
+            First-Pass CI Rate
+          </div>
+          <div className="mt-1 text-xl font-bold text-indigo-700 dark:text-indigo-400">
+            {kpis.firstPassCiRate !== null ? `${kpis.firstPassCiRate}%` : '—'}
+          </div>
+        </div>
+
+        <div
+          className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5"
+          title={
+            data.shipQuality.firstPassReviewTotal > 0
+              ? `${data.shipQuality.firstPassReviewPassed} of ${data.shipQuality.firstPassReviewTotal} reviewed PRs passed review (approve/comment) with 0 review fix attempts`
+              : 'No PR reviews evaluated in this range'
+          }
+        >
+          <div className="text-[11px] font-medium text-[var(--text-muted)]">
+            First-Pass Review Rate
+          </div>
+          <div className="mt-1 text-xl font-bold text-violet-700 dark:text-violet-400">
+            {kpis.firstPassReviewRate !== null ? `${kpis.firstPassReviewRate}%` : '—'}
+          </div>
+        </div>
+
+        <div
+          className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5"
+          title={`Timeouts: ${kpis.fallbackBreakdown.timeout} · 429 Quota: ${kpis.fallbackBreakdown.rate_limit} · Crashes: ${kpis.fallbackBreakdown.crash} · Disconnects: ${kpis.fallbackBreakdown.runner_disconnect}`}
+        >
+          <div className="text-[11px] font-medium text-[var(--text-muted)]">
+            Fallback Triggers
+          </div>
+          <div className="mt-1 text-xl font-bold text-amber-700 dark:text-amber-400">
+            {kpis.fallbackCount}
+          </div>
+          <div className="mt-0.5 truncate text-[10px] text-[var(--text-muted)]">
+            {kpis.fallbackBreakdown.timeout} TO · {kpis.fallbackBreakdown.rate_limit} 429 ·{' '}
+            {kpis.fallbackBreakdown.crash} err
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
+          <div className="text-[11px] font-medium text-[var(--text-muted)]">
+            Median Turn Time
+          </div>
+          <div className="mt-1 text-xl font-bold text-[var(--text-primary)]">
+            {kpis.medianTurnMs !== null ? formatDurationMs(kpis.medianTurnMs) : '—'}
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
+          <div className="text-[11px] font-medium text-[var(--text-muted)]">
+            Metered API Spend
+          </div>
+          <div className="mt-1 text-xl font-bold text-amber-800 dark:text-amber-300">
+            {kpis.meteredTurns > 0 ? formatUsd(kpis.meteredCostUsd) : '—'}
+          </div>
+          <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">
+            {kpis.meteredTurns > 0
+              ? `${kpis.meteredTurns} metered turn${kpis.meteredTurns === 1 ? '' : 's'}`
+              : 'No metered turns'}
+          </div>
+        </div>
+      </div>
+
+      {/* 1. Cost Tier Split by Phase */}
+      <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+              <BarChart3 className="h-4 w-4 text-emerald-700 dark:text-emerald-400" />
+              Cost Tier Split by Phase
+            </h3>
+            <p className="text-[11px] text-[var(--text-muted)]">
+              Dollars shown strictly for Metered API providers (never synthetic CLI estimates).
+            </p>
+          </div>
+          <div className="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
+            {(['turns', 'tokens'] as const).map((m) => (
+              <button
+                key={m}
+                type="button"
+                onClick={() => onMetricChange(m)}
+                className={`rounded-lg px-2.5 py-1 text-xs font-medium capitalize ${
+                  metric === m
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {m}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="mb-3 flex flex-wrap items-center gap-3 text-[11px] text-[var(--text-secondary)]">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-sm bg-emerald-500" />
+            Local (free)
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-sm bg-sky-500" />
+            Subscription (flat fee)
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-sm bg-amber-500" />
+            Metered API ($)
+          </span>
+        </div>
+
+        <div className="space-y-3">
+          {data.costTierByPhase.map((bucket) => {
+            const localVal = metric === 'turns' ? bucket.localTurns : bucket.localTokens;
+            const subVal =
+              metric === 'turns' ? bucket.subscriptionTurns : bucket.subscriptionTokens;
+            const metVal = metric === 'turns' ? bucket.meteredTurns : bucket.meteredTokens;
+            const total = localVal + subVal + metVal;
+            const pct = (v: number) => (total > 0 ? Math.round((v / total) * 100) : 0);
+
+            return (
+              <div key={bucket.bucket} className="space-y-1">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-medium text-[var(--text-primary)]">{bucket.label}</span>
+                  <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] text-[var(--text-muted)]">
+                    {total > 0 ? (
+                      <>
+                        <span className="text-emerald-700 dark:text-emerald-400">
+                          {pct(localVal)}% Local
+                        </span>
+                        <span className="text-sky-700 dark:text-sky-400">
+                          {pct(subVal)}% Sub
+                        </span>
+                        <span className="text-amber-800 dark:text-amber-300">
+                          {pct(metVal)}% API
+                          {bucket.meteredTurns > 0
+                            ? ` (${formatUsd(bucket.meteredCostUsd)})`
+                            : ''}
+                        </span>
+                        <span>
+                          ({metric === 'turns' ? `${total}t` : formatTokens(total)})
+                        </span>
+                      </>
+                    ) : (
+                      <span>No activity</span>
+                    )}
+                  </div>
+                </div>
+                <div className="flex h-3 overflow-hidden rounded-full bg-[var(--bg-elevated)]">
+                  {total > 0 && (
+                    <>
+                      {localVal > 0 && (
+                        <div
+                          className="bg-emerald-500 transition-all"
+                          style={{ width: `${(localVal / total) * 100}%` }}
+                        />
+                      )}
+                      {subVal > 0 && (
+                        <div
+                          className="bg-sky-500 transition-all"
+                          style={{ width: `${(subVal / total) * 100}%` }}
+                        />
+                      )}
+                      {metVal > 0 && (
+                        <div
+                          className="bg-amber-500 transition-all"
+                          style={{ width: `${(metVal / total) * 100}%` }}
+                        />
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        {/* 2. Reliability & Fallbacks */}
+        <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5">
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <div>
+              <h3 className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+                <ShieldAlert className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+                Reliability &amp; Fallbacks
+              </h3>
+              <p className="text-[11px] text-[var(--text-muted)]">
+                Turn completion % per provider (excludes cancelled turns) — measures execution
+                reliability, not code quality.
+              </p>
+            </div>
+          </div>
+
+          <div className="mb-3 grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-4">
+            <div className="rounded-xl bg-[var(--bg-elevated)] p-2">
+              <div className="text-[var(--text-muted)]">Timeout</div>
+              <div className="font-mono text-sm font-bold text-orange-600 dark:text-orange-400">
+                {data.reliability.fallbackCauses.timeout}
+              </div>
+            </div>
+            <div className="rounded-xl bg-[var(--bg-elevated)] p-2">
+              <div className="text-[var(--text-muted)]">429 / Quota</div>
+              <div className="font-mono text-sm font-bold text-amber-700 dark:text-amber-400">
+                {data.reliability.fallbackCauses.rate_limit}
+              </div>
+            </div>
+            <div className="rounded-xl bg-[var(--bg-elevated)] p-2">
+              <div className="text-[var(--text-muted)]">Crash / Err</div>
+              <div className="font-mono text-sm font-bold text-rose-700 dark:text-rose-400">
+                {data.reliability.fallbackCauses.crash}
+              </div>
+            </div>
+            <div className="rounded-xl bg-[var(--bg-elevated)] p-2">
+              <div className="text-[var(--text-muted)]">Disconnect</div>
+              <div className="font-mono text-sm font-bold text-sky-700 dark:text-sky-400">
+                {data.reliability.fallbackCauses.runner_disconnect}
+              </div>
+            </div>
+          </div>
+
+          {data.reliability.byProvider.length > 0 ? (
+            <div className="space-y-2.5">
+              {data.reliability.byProvider.map((p) => {
+                const rate = p.successRate ?? 0;
+                const badge = tierBadge(p.costTier);
+                return (
+                  <div key={p.providerId} className="space-y-1 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="truncate font-medium text-[var(--text-primary)]">
+                          {p.name}
+                        </span>
+                        <span
+                          className={`shrink-0 rounded border px-1 py-0.5 text-[9px] font-semibold ${badge.className}`}
+                        >
+                          {badge.label}
+                        </span>
+                      </div>
+                      <span className="shrink-0 font-mono text-[11px] text-[var(--text-secondary)]">
+                        {p.successRate !== null ? `${p.successRate}%` : '—'} · {p.turns}t
+                      </span>
+                    </div>
+                    <div className="h-2 overflow-hidden rounded-full bg-[var(--bg-elevated)]">
+                      <div
+                        className={`h-full rounded-full ${
+                          rate >= 90
+                            ? 'bg-emerald-500'
+                            : rate >= 75
+                              ? 'bg-amber-500'
+                              : 'bg-rose-500'
+                        }`}
+                        style={{ width: `${rate}%` }}
+                      />
+                    </div>
+                    {(p.timeouts > 0 || p.rateLimits > 0 || p.crashes > 0 || p.runnerDisconnects > 0) && (
+                      <div className="flex flex-wrap gap-2 text-[10px] text-[var(--text-muted)]">
+                        {p.timeouts > 0 && <span>{p.timeouts} timeout</span>}
+                        {p.rateLimits > 0 && <span>{p.rateLimits} 429</span>}
+                        {p.crashes > 0 && <span>{p.crashes} crash</span>}
+                        {p.runnerDisconnects > 0 && (
+                          <span>{p.runnerDisconnects} disconnect</span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <p className="py-4 text-center text-xs text-[var(--text-muted)]">
+              No turns recorded in this range.
+            </p>
+          )}
+        </section>
+
+        {/* 3. Speed & Phase Bottlenecks */}
+        <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5">
+          <h3 className="mb-3 flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+            <Clock className="h-4 w-4 text-indigo-700 dark:text-indigo-400" />
+            Speed &amp; Phase Bottlenecks
+          </h3>
+
+          {data.speedBottlenecks.byModel.length > 0 ? (
+            <div className="space-y-2.5">
+              {data.speedBottlenecks.byModel.slice(0, 6).map((m) => (
+                <div key={`${m.providerId}::${m.modelId}`} className="space-y-1 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate font-medium text-[var(--text-primary)]">
+                      {m.label}
+                    </span>
+                    <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
+                      p50 {formatDurationMs(m.medianMs)} · p95 {formatDurationMs(m.p95Ms)}
+                    </span>
+                  </div>
+                  <div className="relative h-2 overflow-hidden rounded-full bg-[var(--bg-elevated)]">
+                    {m.p95Ms !== null && (
+                      <div
+                        className="h-full rounded-full bg-indigo-500/35"
+                        style={{ width: `${Math.max(4, (m.p95Ms / maxModelP95) * 100)}%` }}
+                      />
+                    )}
+                    {m.medianMs !== null && (
+                      <div
+                        className="absolute inset-y-0 left-0 rounded-full bg-indigo-500"
+                        style={{ width: `${Math.max(3, (m.medianMs / maxModelP95) * 100)}%` }}
+                      />
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="py-2 text-xs text-[var(--text-muted)]">
+              No completed turn latency samples yet.
+            </p>
+          )}
+
+          <div className="mt-4 border-t border-[var(--border-subtle)] pt-3">
+            <div className="mb-2 text-[11px] font-semibold text-[var(--text-secondary)]">
+              Time by Phase (Active Compute vs. Waiting on User)
+            </div>
+            {totalPhaseMs > 0 ? (
+              <div className="space-y-1.5">
+                {data.speedBottlenecks.phaseDurations.slice(0, 5).map((pd) => (
+                  <div
+                    key={`${pd.kind}:${pd.phase}`}
+                    className="flex items-center justify-between gap-2 text-[11px]"
+                  >
+                    <span className="flex items-center gap-1.5 text-[var(--text-primary)]">
+                      <span
+                        className={`h-2 w-2 rounded-full ${
+                          pd.kind === 'waiting_user'
+                            ? 'bg-amber-400'
+                            : pd.kind === 'ship_wait'
+                              ? 'bg-sky-400'
+                              : 'bg-emerald-400'
+                        }`}
+                      />
+                      {pd.label}
+                    </span>
+                    <span className="font-mono text-[var(--text-muted)]">
+                      {formatDurationMs(pd.totalMs)} ({Math.round((pd.totalMs / totalPhaseMs) * 100)}%)
+                    </span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-[11px] text-[var(--text-muted)]">
+                Phase transition timing will populate as sessions progress.
+              </p>
+            )}
+          </div>
+        </section>
+      </div>
+
+      {/* 4. Ship Quality & Autonomy */}
+      <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5">
+        <h3 className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+          <GitMerge className="h-4 w-4 text-emerald-700 dark:text-emerald-400" />
+          Ship Quality &amp; Autonomy
+        </h3>
+        <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+          Ship runs created in this range. First-Pass CI and First-Pass Review count evaluated runs
+          only (skipped/unreviewed runs excluded).
+        </p>
+        <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+          <div className="rounded-xl bg-[var(--bg-elevated)] p-3">
+            <div className="text-[11px] text-[var(--text-muted)]">Total Ship Runs</div>
+            <div className="mt-0.5 text-lg font-bold text-[var(--text-primary)]">
+              {data.shipQuality.totalShipRuns}
+            </div>
+          </div>
+          <div
+            className="rounded-xl bg-[var(--bg-elevated)] p-3"
+            title={`${data.shipQuality.firstPassCiPassed} of ${data.shipQuality.firstPassCiTotal} evaluated PRs`}
+          >
+            <div className="text-[11px] text-[var(--text-muted)]">First-Pass CI</div>
+            <div className="mt-0.5 text-lg font-bold text-indigo-700 dark:text-indigo-400">
+              {data.shipQuality.firstPassCiRate !== null
+                ? `${data.shipQuality.firstPassCiRate}%`
+                : '—'}
+            </div>
+          </div>
+          <div
+            className="rounded-xl bg-[var(--bg-elevated)] p-3"
+            title={`${data.shipQuality.firstPassReviewPassed} of ${data.shipQuality.firstPassReviewTotal} reviewed PRs (approve/comment with 0 fix attempts)`}
+          >
+            <div className="text-[11px] text-[var(--text-muted)]">First-Pass Review</div>
+            <div className="mt-0.5 text-lg font-bold text-violet-700 dark:text-violet-400">
+              {data.shipQuality.firstPassReviewRate !== null
+                ? `${data.shipQuality.firstPassReviewRate}%`
+                : '—'}
+            </div>
+          </div>
+          <div className="rounded-xl bg-[var(--bg-elevated)] p-3">
+            <div className="text-[11px] text-[var(--text-muted)]">Avg CI Fixes / PR</div>
+            <div className="mt-0.5 text-lg font-bold text-[var(--text-primary)]">
+              {data.shipQuality.avgCiFixAttempts ?? '—'}
+            </div>
+          </div>
+          <div className="rounded-xl bg-[var(--bg-elevated)] p-3">
+            <div className="text-[11px] text-[var(--text-muted)]">Avg Review Fixes / PR</div>
+            <div className="mt-0.5 text-lg font-bold text-[var(--text-primary)]">
+              {data.shipQuality.avgReviewFixAttempts ?? '—'}
+            </div>
+          </div>
+          <div
+            className="rounded-xl bg-[var(--bg-elevated)] p-3"
+            title={`${data.shipQuality.mergedCount} merged / (${data.shipQuality.mergedCount} merged + ${data.shipQuality.failedCount} failed + ${data.shipQuality.stalledCount} stalled)`}
+          >
+            <div className="text-[11px] text-[var(--text-muted)]">Merge Rate</div>
+            <div className="mt-0.5 text-lg font-bold text-emerald-700 dark:text-emerald-400">
+              {data.shipQuality.mergeRate !== null ? `${data.shipQuality.mergeRate}%` : '—'}
+            </div>
+            <div className="text-[10px] text-[var(--text-muted)]">
+              {data.shipQuality.mergedCount} merged · {data.shipQuality.failedCount} failed ·{' '}
+              {data.shipQuality.stalledCount} stalled
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* 5. Model Capability Matrix */}
+      <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5">
+        <div className="mb-3 flex items-center justify-between gap-2">
+          <div>
+            <h3 className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+              <Cpu className="h-4 w-4 text-indigo-700 dark:text-indigo-400" />
+              Model Capability Matrix
+            </h3>
+            <p className="text-[11px] text-[var(--text-muted)]">
+              Turn completion rate by phase — % of non-cancelled turns that finished without error,
+              timeout, 429, or disconnect (not PR review or code quality). Fallback Out % is the
+              share of turns that failed over to another provider.
+            </p>
+          </div>
+        </div>
+
+        {data.modelMatrix.length > 0 ? (
+          <>
+            {/* Mobile Cards */}
+            <div className="space-y-2.5 sm:hidden">
+              {data.modelMatrix.map((row) => {
+                const badge = tierBadge(row.costTier);
+                return (
+                  <div
+                    key={`${row.providerId}::${row.modelId}`}
+                    className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-3 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate font-semibold text-[var(--text-primary)]">
+                        {row.label}
+                      </span>
+                      <span
+                        className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-semibold ${badge.className}`}
+                      >
+                        {badge.label}
+                      </span>
+                    </div>
+                    <div className="mt-2 text-[10px] font-medium uppercase tracking-wide text-[var(--text-muted)]">
+                      Turn completion by phase
+                    </div>
+                    <div className="mt-1 grid grid-cols-2 gap-1.5 text-[11px]">
+                      {MATRIX_PHASE_COLUMNS.map((col) => (
+                        <div key={col.key} title={phaseCellTitle(row.phases[col.key])}>
+                          {col.label}:{' '}
+                          <strong>
+                            {formatCellRate(
+                              row.phases[col.key].successRate,
+                              row.phases[col.key].turns,
+                            )}
+                          </strong>
+                        </div>
+                      ))}
+                      <div
+                        className="text-[var(--text-muted)]"
+                        title={`${row.failoverOutTurns} of ${row.totalTurns} turns failed over to another provider`}
+                      >
+                        Fallback Out:{' '}
+                        {row.fallbackOutPct !== null ? `${row.fallbackOutPct}%` : '—'}
+                      </div>
+                      <div className="text-[var(--text-muted)]">
+                        Median:{' '}
+                        {row.medianTurnMs !== null ? formatDurationMs(row.medianTurnMs) : '—'}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Desktop Table */}
+            <div className="hidden overflow-x-auto sm:block">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-[var(--border-subtle)] text-[11px] text-[var(--text-muted)]">
+                    <th className="py-2 pr-3 font-medium">Model</th>
+                    <th className="py-2 pr-3 font-medium">Tier</th>
+                    {MATRIX_PHASE_COLUMNS.map((col) => (
+                      <th
+                        key={col.key}
+                        className="py-2 pr-3 text-right font-medium"
+                        title={`Turn completion % during ${col.label} (finished cleanly / total turns)`}
+                      >
+                        {col.label}
+                      </th>
+                    ))}
+                    <th
+                      className="py-2 pr-3 text-right font-medium"
+                      title="% of this model's turns that failed over to another provider"
+                    >
+                      Fallback Out %
+                    </th>
+                    <th className="py-2 text-right font-medium">Median Turn</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-subtle)]">
+                  {data.modelMatrix.map((row) => {
+                    const badge = tierBadge(row.costTier);
+                    return (
+                      <tr key={`${row.providerId}::${row.modelId}`}>
+                        <td className="py-2.5 pr-3 font-medium text-[var(--text-primary)]">
+                          {row.label}
+                        </td>
+                        <td className="py-2.5 pr-3">
+                          <span
+                            className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${badge.className}`}
+                          >
+                            {badge.label}
+                          </span>
+                        </td>
+                        {MATRIX_PHASE_COLUMNS.map((col) => (
+                          <td
+                            key={col.key}
+                            className="py-2.5 pr-3 text-right font-mono"
+                            title={phaseCellTitle(row.phases[col.key])}
+                          >
+                            {formatCellRate(
+                              row.phases[col.key].successRate,
+                              row.phases[col.key].turns,
+                            )}
+                          </td>
+                        ))}
+                        <td
+                          className="py-2.5 pr-3 text-right font-mono text-amber-700 dark:text-amber-400"
+                          title={`${row.failoverOutTurns} of ${row.totalTurns} turns failed over to another provider`}
+                        >
+                          {row.fallbackOutPct !== null ? `${row.fallbackOutPct}%` : '—'}
+                        </td>
+                        <td className="py-2.5 text-right font-mono text-[var(--text-secondary)]">
+                          {row.medianTurnMs !== null
+                            ? formatDurationMs(row.medianTurnMs)
+                            : '—'}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </>
+        ) : (
+          <div className="rounded-xl border border-dashed border-[var(--border-subtle)] py-6 text-center text-xs text-[var(--text-muted)]">
+            No model turns recorded in the selected {range} window.
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
+
 export function DashboardAnalyticsTab({ projects }: DashboardAnalyticsTabProps) {
   const [range, setRange] = useState<AnalyticsRange>('7d');
   const [projectId, setProjectId] = useState<string>('');
@@ -83,16 +740,6 @@ export function DashboardAnalyticsTab({ projects }: DashboardAnalyticsTabProps) 
   useEffect(() => {
     void loadAnalytics();
   }, [loadAnalytics]);
-
-  const kpis = data?.kpis;
-  const maxModelP95 = Math.max(
-    1,
-    ...(data?.speedBottlenecks.byModel.map((m) => m.p95Ms ?? m.medianMs ?? 0) ?? [1]),
-  );
-  const totalPhaseMs = (data?.speedBottlenecks.phaseDurations ?? []).reduce(
-    (acc, p) => acc + p.totalMs,
-    0,
-  );
 
   return (
     <div className="space-y-4">
@@ -167,575 +814,13 @@ export function DashboardAnalyticsTab({ projects }: DashboardAnalyticsTabProps) 
           <Loader2 className="mr-2 h-5 w-5 animate-spin text-indigo-500" />
           Loading analytics…
         </div>
-      ) : data && kpis ? (
-        <>
-          {/* Top KPI Strip */}
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
-            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
-              <div className="text-[11px] font-medium text-[var(--text-muted)]">
-                Local Offload Share
-              </div>
-              <div className="mt-1 flex items-baseline gap-2">
-                <span className="text-xl font-bold text-emerald-700 dark:text-emerald-400">
-                  {kpis.localOffloadPct !== null ? `${kpis.localOffloadPct}%` : '—'}
-                </span>
-                {kpis.localOffloadDeltaPts !== null && (
-                  <span
-                    className={`inline-flex items-center gap-0.5 text-[11px] font-medium ${
-                      kpis.localOffloadDeltaPts >= 0
-                        ? 'text-emerald-700 dark:text-emerald-400'
-                        : 'text-amber-700 dark:text-amber-400'
-                    }`}
-                  >
-                    {kpis.localOffloadDeltaPts >= 0 ? (
-                      <TrendingUp className="h-3 w-3" />
-                    ) : (
-                      <TrendingDown className="h-3 w-3" />
-                    )}
-                    {kpis.localOffloadDeltaPts > 0 ? '+' : ''}
-                    {kpis.localOffloadDeltaPts} pts
-                  </span>
-                )}
-              </div>
-            </div>
-
-            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
-              <div className="text-[11px] font-medium text-[var(--text-muted)]">
-                First-Pass CI Rate
-              </div>
-              <div className="mt-1 text-xl font-bold text-indigo-700 dark:text-indigo-400">
-                {kpis.firstPassCiRate !== null ? `${kpis.firstPassCiRate}%` : '—'}
-              </div>
-            </div>
-
-            <div
-              className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5"
-              title={`Timeouts: ${kpis.fallbackBreakdown.timeout} · 429 Quota: ${kpis.fallbackBreakdown.rate_limit} · Crashes: ${kpis.fallbackBreakdown.crash} · Disconnects: ${kpis.fallbackBreakdown.runner_disconnect}`}
-            >
-              <div className="text-[11px] font-medium text-[var(--text-muted)]">
-                Fallback Triggers
-              </div>
-              <div className="mt-1 text-xl font-bold text-amber-700 dark:text-amber-400">
-                {kpis.fallbackCount}
-              </div>
-              <div className="mt-0.5 truncate text-[10px] text-[var(--text-muted)]">
-                {kpis.fallbackBreakdown.timeout} TO · {kpis.fallbackBreakdown.rate_limit} 429 ·{' '}
-                {kpis.fallbackBreakdown.crash} err
-              </div>
-            </div>
-
-            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
-              <div className="text-[11px] font-medium text-[var(--text-muted)]">
-                Median Turn Time
-              </div>
-              <div className="mt-1 text-xl font-bold text-[var(--text-primary)]">
-                {kpis.medianTurnMs !== null ? formatDurationMs(kpis.medianTurnMs) : '—'}
-              </div>
-            </div>
-
-            <div className="col-span-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 lg:col-span-1">
-              <div className="text-[11px] font-medium text-[var(--text-muted)]">
-                Metered API Spend
-              </div>
-              <div className="mt-1 text-xl font-bold text-amber-800 dark:text-amber-300">
-                {kpis.meteredTurns > 0 ? formatUsd(kpis.meteredCostUsd) : '—'}
-              </div>
-              <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">
-                {kpis.meteredTurns > 0
-                  ? `${kpis.meteredTurns} metered turn${kpis.meteredTurns === 1 ? '' : 's'}`
-                  : 'No metered turns'}
-              </div>
-            </div>
-          </div>
-
-          {/* 1. Cost Tier Split by Phase */}
-          <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5">
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h3 className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
-                  <BarChart3 className="h-4 w-4 text-emerald-700 dark:text-emerald-400" />
-                  Cost Tier Split by Phase
-                </h3>
-                <p className="text-[11px] text-[var(--text-muted)]">
-                  Dollars shown strictly for Metered API providers (never synthetic CLI estimates).
-                </p>
-              </div>
-              <div className="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
-                {(['turns', 'tokens'] as const).map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => setMetric(m)}
-                    className={`rounded-lg px-2.5 py-1 text-xs font-medium capitalize ${
-                      metric === m
-                        ? 'bg-indigo-600 text-white'
-                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                    }`}
-                  >
-                    {m}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="mb-3 flex flex-wrap items-center gap-3 text-[11px] text-[var(--text-secondary)]">
-              <span className="inline-flex items-center gap-1.5">
-                <span className="h-2.5 w-2.5 rounded-sm bg-emerald-500" />
-                Local (free)
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="h-2.5 w-2.5 rounded-sm bg-sky-500" />
-                Subscription (flat fee)
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="h-2.5 w-2.5 rounded-sm bg-amber-500" />
-                Metered API ($)
-              </span>
-            </div>
-
-            <div className="space-y-3">
-              {data.costTierByPhase.map((bucket) => {
-                const localVal = metric === 'turns' ? bucket.localTurns : bucket.localTokens;
-                const subVal =
-                  metric === 'turns' ? bucket.subscriptionTurns : bucket.subscriptionTokens;
-                const metVal = metric === 'turns' ? bucket.meteredTurns : bucket.meteredTokens;
-                const total = localVal + subVal + metVal;
-                const pct = (v: number) => (total > 0 ? Math.round((v / total) * 100) : 0);
-
-                return (
-                  <div key={bucket.bucket} className="space-y-1">
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <span className="font-medium text-[var(--text-primary)]">{bucket.label}</span>
-                      <div className="flex items-center gap-3 font-mono text-[11px] text-[var(--text-muted)]">
-                        {total > 0 ? (
-                          <>
-                            <span className="text-emerald-700 dark:text-emerald-400">
-                              {pct(localVal)}% Local
-                            </span>
-                            <span className="text-sky-700 dark:text-sky-400">
-                              {pct(subVal)}% Sub
-                            </span>
-                            <span className="text-amber-800 dark:text-amber-300">
-                              {pct(metVal)}% API
-                              {bucket.meteredTurns > 0
-                                ? ` (${formatUsd(bucket.meteredCostUsd)})`
-                                : ''}
-                            </span>
-                            <span>
-                              ({metric === 'turns' ? `${total}t` : formatTokens(total)})
-                            </span>
-                          </>
-                        ) : (
-                          <span>No activity</span>
-                        )}
-                      </div>
-                    </div>
-                    <div className="flex h-3 overflow-hidden rounded-full bg-[var(--bg-elevated)]">
-                      {total > 0 && (
-                        <>
-                          {localVal > 0 && (
-                            <div
-                              className="bg-emerald-500 transition-all"
-                              style={{ width: `${(localVal / total) * 100}%` }}
-                            />
-                          )}
-                          {subVal > 0 && (
-                            <div
-                              className="bg-sky-500 transition-all"
-                              style={{ width: `${(subVal / total) * 100}%` }}
-                            />
-                          )}
-                          {metVal > 0 && (
-                            <div
-                              className="bg-amber-500 transition-all"
-                              style={{ width: `${(metVal / total) * 100}%` }}
-                            />
-                          )}
-                        </>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </section>
-
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-            {/* 2. Reliability & Fallbacks */}
-            <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5">
-              <div className="mb-3 flex items-center justify-between gap-2">
-                <h3 className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
-                  <ShieldAlert className="h-4 w-4 text-amber-600 dark:text-amber-400" />
-                  Reliability &amp; Fallbacks
-                </h3>
-              </div>
-
-              <div className="mb-3 grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-4">
-                <div className="rounded-xl bg-[var(--bg-elevated)] p-2">
-                  <div className="text-[var(--text-muted)]">Timeout</div>
-                  <div className="font-mono text-sm font-bold text-orange-600 dark:text-orange-400">
-                    {data.reliability.fallbackCauses.timeout}
-                  </div>
-                </div>
-                <div className="rounded-xl bg-[var(--bg-elevated)] p-2">
-                  <div className="text-[var(--text-muted)]">429 / Quota</div>
-                  <div className="font-mono text-sm font-bold text-amber-700 dark:text-amber-400">
-                    {data.reliability.fallbackCauses.rate_limit}
-                  </div>
-                </div>
-                <div className="rounded-xl bg-[var(--bg-elevated)] p-2">
-                  <div className="text-[var(--text-muted)]">Crash / Err</div>
-                  <div className="font-mono text-sm font-bold text-rose-700 dark:text-rose-400">
-                    {data.reliability.fallbackCauses.crash}
-                  </div>
-                </div>
-                <div className="rounded-xl bg-[var(--bg-elevated)] p-2">
-                  <div className="text-[var(--text-muted)]">Disconnect</div>
-                  <div className="font-mono text-sm font-bold text-sky-700 dark:text-sky-400">
-                    {data.reliability.fallbackCauses.runner_disconnect}
-                  </div>
-                </div>
-              </div>
-
-              {data.reliability.byProvider.length > 0 ? (
-                <div className="space-y-2.5">
-                  {data.reliability.byProvider.map((p) => {
-                    const rate = p.successRate ?? 0;
-                    const badge = tierBadge(p.costTier);
-                    return (
-                      <div key={p.providerId} className="space-y-1 text-xs">
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex min-w-0 items-center gap-1.5">
-                            <span className="truncate font-medium text-[var(--text-primary)]">
-                              {p.name}
-                            </span>
-                            <span
-                              className={`shrink-0 rounded border px-1 py-0.5 text-[9px] font-semibold ${badge.className}`}
-                            >
-                              {badge.label}
-                            </span>
-                          </div>
-                          <span className="shrink-0 font-mono text-[11px] text-[var(--text-secondary)]">
-                            {p.successRate !== null ? `${p.successRate}%` : '—'} · {p.turns}t
-                          </span>
-                        </div>
-                        <div className="h-2 overflow-hidden rounded-full bg-[var(--bg-elevated)]">
-                          <div
-                            className={`h-full rounded-full ${
-                              rate >= 90
-                                ? 'bg-emerald-500'
-                                : rate >= 75
-                                  ? 'bg-amber-500'
-                                  : 'bg-rose-500'
-                            }`}
-                            style={{ width: `${rate}%` }}
-                          />
-                        </div>
-                        {(p.timeouts > 0 || p.rateLimits > 0 || p.crashes > 0 || p.runnerDisconnects > 0) && (
-                          <div className="flex flex-wrap gap-2 text-[10px] text-[var(--text-muted)]">
-                            {p.timeouts > 0 && <span>{p.timeouts} timeout</span>}
-                            {p.rateLimits > 0 && <span>{p.rateLimits} 429</span>}
-                            {p.crashes > 0 && <span>{p.crashes} crash</span>}
-                            {p.runnerDisconnects > 0 && <span>{p.runnerDisconnects} disconnect</span>}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              ) : (
-                <p className="py-4 text-center text-xs text-[var(--text-muted)]">
-                  No turns recorded in this range.
-                </p>
-              )}
-            </section>
-
-            {/* 3. Speed & Phase Bottlenecks */}
-            <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5">
-              <h3 className="mb-3 flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
-                <Clock className="h-4 w-4 text-indigo-700 dark:text-indigo-400" />
-                Speed &amp; Phase Bottlenecks
-              </h3>
-
-              {data.speedBottlenecks.byModel.length > 0 ? (
-                <div className="space-y-2.5">
-                  {data.speedBottlenecks.byModel.slice(0, 6).map((m) => (
-                    <div key={`${m.providerId}::${m.modelId}`} className="space-y-1 text-xs">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="truncate font-medium text-[var(--text-primary)]">
-                          {m.label}
-                        </span>
-                        <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
-                          p50 {formatDurationMs(m.medianMs)} · p95 {formatDurationMs(m.p95Ms)}
-                        </span>
-                      </div>
-                      <div className="relative h-2 overflow-hidden rounded-full bg-[var(--bg-elevated)]">
-                        {m.p95Ms !== null && (
-                          <div
-                            className="h-full rounded-full bg-indigo-500/35"
-                            style={{ width: `${Math.max(4, (m.p95Ms / maxModelP95) * 100)}%` }}
-                          />
-                        )}
-                        {m.medianMs !== null && (
-                          <div
-                            className="absolute inset-y-0 left-0 rounded-full bg-indigo-500"
-                            style={{ width: `${Math.max(3, (m.medianMs / maxModelP95) * 100)}%` }}
-                          />
-                        )}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <p className="py-2 text-xs text-[var(--text-muted)]">
-                  No completed turn latency samples yet.
-                </p>
-              )}
-
-              <div className="mt-4 border-t border-[var(--border-subtle)] pt-3">
-                <div className="mb-2 text-[11px] font-semibold text-[var(--text-secondary)]">
-                  Time by Phase (Active Compute vs. Waiting on User)
-                </div>
-                {totalPhaseMs > 0 ? (
-                  <div className="space-y-1.5">
-                    {data.speedBottlenecks.phaseDurations.slice(0, 5).map((pd) => (
-                      <div
-                        key={`${pd.kind}:${pd.phase}`}
-                        className="flex items-center justify-between gap-2 text-[11px]"
-                      >
-                        <span className="flex items-center gap-1.5 text-[var(--text-primary)]">
-                          <span
-                            className={`h-2 w-2 rounded-full ${
-                              pd.kind === 'waiting_user'
-                                ? 'bg-amber-400'
-                                : pd.kind === 'ship_wait'
-                                  ? 'bg-sky-400'
-                                  : 'bg-emerald-500'
-                            }`}
-                          />
-                          {pd.label}
-                        </span>
-                        <span className="font-mono text-[var(--text-muted)]">
-                          {formatDurationMs(pd.totalMs)} ({Math.round((pd.totalMs / totalPhaseMs) * 100)}%)
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="text-[11px] text-[var(--text-muted)]">
-                    Phase transition timing will populate as sessions progress.
-                  </p>
-                )}
-              </div>
-            </section>
-          </div>
-
-          {/* 4. Ship Quality & Autonomy */}
-          <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5">
-            <h3 className="mb-3 flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
-              <GitMerge className="h-4 w-4 text-emerald-700 dark:text-emerald-400" />
-              Ship Quality &amp; Autonomy
-            </h3>
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
-              <div className="rounded-xl bg-[var(--bg-elevated)] p-3">
-                <div className="text-[11px] text-[var(--text-muted)]">Total Ship Runs</div>
-                <div className="mt-0.5 text-lg font-bold text-[var(--text-primary)]">
-                  {data.shipQuality.totalShipRuns}
-                </div>
-              </div>
-              <div className="rounded-xl bg-[var(--bg-elevated)] p-3">
-                <div className="text-[11px] text-[var(--text-muted)]">First-Pass CI</div>
-                <div className="mt-0.5 text-lg font-bold text-indigo-700 dark:text-indigo-400">
-                  {data.shipQuality.firstPassCiRate !== null
-                    ? `${data.shipQuality.firstPassCiRate}%`
-                    : '—'}
-                </div>
-              </div>
-              <div className="rounded-xl bg-[var(--bg-elevated)] p-3">
-                <div className="text-[11px] text-[var(--text-muted)]">Avg CI Fixes / PR</div>
-                <div className="mt-0.5 text-lg font-bold text-[var(--text-primary)]">
-                  {data.shipQuality.avgCiFixAttempts ?? '—'}
-                </div>
-              </div>
-              <div className="rounded-xl bg-[var(--bg-elevated)] p-3">
-                <div className="text-[11px] text-[var(--text-muted)]">Avg Review Fixes / PR</div>
-                <div className="mt-0.5 text-lg font-bold text-[var(--text-primary)]">
-                  {data.shipQuality.avgReviewFixAttempts ?? '—'}
-                </div>
-              </div>
-              <div className="col-span-2 rounded-xl bg-[var(--bg-elevated)] p-3 sm:col-span-1">
-                <div className="text-[11px] text-[var(--text-muted)]">Merge Rate</div>
-                <div className="mt-0.5 text-lg font-bold text-emerald-700 dark:text-emerald-400">
-                  {data.shipQuality.mergeRate !== null ? `${data.shipQuality.mergeRate}%` : '—'}
-                </div>
-                <div className="text-[10px] text-[var(--text-muted)]">
-                  {data.shipQuality.mergedCount} merged · {data.shipQuality.failedCount} failed ·{' '}
-                  {data.shipQuality.stalledCount} stalled
-                </div>
-              </div>
-            </div>
-          </section>
-
-          {/* 5. Model Capability Matrix */}
-          <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5">
-            <div className="mb-3 flex items-center justify-between gap-2">
-              <div>
-                <h3 className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
-                  <Cpu className="h-4 w-4 text-indigo-700 dark:text-indigo-400" />
-                  Model Capability Matrix
-                </h3>
-                <p className="text-[11px] text-[var(--text-muted)]">
-                  Per-phase success rate grounded in actual AgentMesh turn outcomes.
-                </p>
-              </div>
-            </div>
-
-            {data.modelMatrix.length > 0 ? (
-              <>
-                {/* Mobile Cards */}
-                <div className="space-y-2.5 sm:hidden">
-                  {data.modelMatrix.map((row) => {
-                    const badge = tierBadge(row.costTier);
-                    return (
-                      <div
-                        key={`${row.providerId}::${row.modelId}`}
-                        className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-3 text-xs"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="truncate font-semibold text-[var(--text-primary)]">
-                            {row.label}
-                          </span>
-                          <span
-                            className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-semibold ${badge.className}`}
-                          >
-                            {badge.label}
-                          </span>
-                        </div>
-                        <div className="mt-2 grid grid-cols-2 gap-1.5 text-[11px]">
-                          <div>
-                            Grill/Plan:{' '}
-                            <strong>
-                              {formatCellRate(
-                                row.phases.grill_plan.successRate,
-                                row.phases.grill_plan.turns,
-                              )}
-                            </strong>
-                          </div>
-                          <div>
-                            Implement:{' '}
-                            <strong>
-                              {formatCellRate(
-                                row.phases.implement.successRate,
-                                row.phases.implement.turns,
-                              )}
-                            </strong>
-                          </div>
-                          <div>
-                            Review:{' '}
-                            <strong>
-                              {formatCellRate(
-                                row.phases.review.successRate,
-                                row.phases.review.turns,
-                              )}
-                            </strong>
-                          </div>
-                          <div>
-                            CI Fix:{' '}
-                            <strong>
-                              {formatCellRate(
-                                row.phases.ci_fix.successRate,
-                                row.phases.ci_fix.turns,
-                              )}
-                            </strong>
-                          </div>
-                          <div className="text-[var(--text-muted)]">
-                            Fallback Out: {row.fallbackOutPct !== null ? `${row.fallbackOutPct}%` : '—'}
-                          </div>
-                          <div className="text-[var(--text-muted)]">
-                            Median: {row.medianTurnMs !== null ? formatDurationMs(row.medianTurnMs) : '—'}
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-
-                {/* Desktop Table */}
-                <div className="hidden overflow-x-auto sm:block">
-                  <table className="w-full text-left text-xs">
-                    <thead>
-                      <tr className="border-b border-[var(--border-subtle)] text-[11px] text-[var(--text-muted)]">
-                        <th className="py-2 pr-3 font-medium">Model</th>
-                        <th className="py-2 pr-3 font-medium">Tier</th>
-                        <th className="py-2 pr-3 text-right font-medium">Grill/Plan</th>
-                        <th className="py-2 pr-3 text-right font-medium">Implement</th>
-                        <th className="py-2 pr-3 text-right font-medium">Review</th>
-                        <th className="py-2 pr-3 text-right font-medium">CI Fix</th>
-                        <th className="py-2 pr-3 text-right font-medium">Fallback Out %</th>
-                        <th className="py-2 text-right font-medium">Median Turn</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[var(--border-subtle)]">
-                      {data.modelMatrix.map((row) => {
-                        const badge = tierBadge(row.costTier);
-                        return (
-                          <tr key={`${row.providerId}::${row.modelId}`}>
-                            <td className="py-2.5 pr-3 font-medium text-[var(--text-primary)]">
-                              {row.label}
-                            </td>
-                            <td className="py-2.5 pr-3">
-                              <span
-                                className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${badge.className}`}
-                              >
-                                {badge.label}
-                              </span>
-                            </td>
-                            <td className="py-2.5 pr-3 text-right font-mono">
-                              {formatCellRate(
-                                row.phases.grill_plan.successRate,
-                                row.phases.grill_plan.turns,
-                              )}
-                            </td>
-                            <td className="py-2.5 pr-3 text-right font-mono">
-                              {formatCellRate(
-                                row.phases.implement.successRate,
-                                row.phases.implement.turns,
-                              )}
-                            </td>
-                            <td className="py-2.5 pr-3 text-right font-mono">
-                              {formatCellRate(
-                                row.phases.review.successRate,
-                                row.phases.review.turns,
-                              )}
-                            </td>
-                            <td className="py-2.5 pr-3 text-right font-mono">
-                              {formatCellRate(
-                                row.phases.ci_fix.successRate,
-                                row.phases.ci_fix.turns,
-                              )}
-                            </td>
-                            <td className="py-2.5 pr-3 text-right font-mono text-amber-700 dark:text-amber-400">
-                              {row.fallbackOutPct !== null ? `${row.fallbackOutPct}%` : '—'}
-                            </td>
-                            <td className="py-2.5 text-right font-mono text-[var(--text-secondary)]">
-                              {row.medianTurnMs !== null
-                                ? formatDurationMs(row.medianTurnMs)
-                                : '—'}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              </>
-            ) : (
-              <div className="rounded-xl border border-dashed border-[var(--border-subtle)] py-6 text-center text-xs text-[var(--text-muted)]">
-                No model turns recorded in the selected {range} window.
-              </div>
-            )}
-          </section>
-        </>
+      ) : data && data.kpis ? (
+        <DashboardAnalyticsContent
+          data={data}
+          range={range}
+          metric={metric}
+          onMetricChange={setMetric}
+        />
       ) : null}
     </div>
   );

@@ -989,6 +989,19 @@ export class DashboardService {
       ciEvaluatedShips.length > 0
         ? Math.round((firstPassCiShips.length / ciEvaluatedShips.length) * 1000) / 10
         : null;
+    const reviewEvaluatedShips = windowShips.filter(
+      (r) =>
+        !r.pipelineDetails?.skipPrReview &&
+        (r.pipelineDetails?.reviewVerdict != null || r.reviewFixAttempts > 0),
+    );
+    const firstPassReviewShips = reviewEvaluatedShips.filter(
+      (r) =>
+        r.reviewFixAttempts === 0 && r.pipelineDetails?.reviewVerdict !== 'request_changes',
+    );
+    const firstPassReviewRate =
+      reviewEvaluatedShips.length > 0
+        ? Math.round((firstPassReviewShips.length / reviewEvaluatedShips.length) * 1000) / 10
+        : null;
     const avgCiFixAttempts =
       windowShips.length > 0
         ? Math.round(
@@ -1047,6 +1060,7 @@ export class DashboardService {
             m.phases[b].turns > 0
               ? Math.round((m.phases[b].success / m.phases[b].turns) * 1000) / 10
               : null,
+          successTurns: m.phases[b].success,
         });
         return {
           providerId: m.providerId,
@@ -1062,6 +1076,7 @@ export class DashboardService {
           },
           fallbackOutPct:
             m.turns > 0 ? Math.round((m.failoverOut / m.turns) * 1000) / 10 : null,
+          failoverOutTurns: m.failoverOut,
           medianTurnMs: computePercentile(m.durations, 50),
         };
       })
@@ -1077,6 +1092,7 @@ export class DashboardService {
         localOffloadPct,
         localOffloadDeltaPts,
         firstPassCiRate,
+        firstPassReviewRate,
         fallbackCount: totalFallbackCount,
         fallbackBreakdown: fallbackCauses,
         medianTurnMs: computePercentile(allSuccessDurations, 50),
@@ -1101,6 +1117,11 @@ export class DashboardService {
         stalledCount: stalledShips.length,
         cancelledCount: cancelledShips.length,
         firstPassCiRate,
+        firstPassCiPassed: firstPassCiShips.length,
+        firstPassCiTotal: ciEvaluatedShips.length,
+        firstPassReviewRate,
+        firstPassReviewPassed: firstPassReviewShips.length,
+        firstPassReviewTotal: reviewEvaluatedShips.length,
         avgCiFixAttempts,
         avgReviewFixAttempts,
         mergeRate,
