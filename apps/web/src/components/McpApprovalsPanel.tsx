@@ -43,11 +43,15 @@ export function McpApprovalsPanel() {
   const decide = async (
     id: string,
     decision: 'approve_once' | 'approve_session' | 'approve_always' | 'deny',
+    reason?: string,
   ) => {
     setBusyId(id);
     setError(null);
     try {
-      await apiClient.decideMcpApproval(id, { decision });
+      await apiClient.decideMcpApproval(id, {
+        decision,
+        ...(reason ? { reason } : {}),
+      });
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to record decision.');
@@ -166,7 +170,8 @@ function statusMeta(approval: McpApprovalRequestDto): {
   }
 }
 
-function ApprovalRow({
+/** Exported for tests: one audit row with live decision controls. */
+export function ApprovalRow({
   approval,
   busy,
   onDecide,
@@ -176,9 +181,11 @@ function ApprovalRow({
   onDecide: (
     id: string,
     decision: 'approve_once' | 'approve_session' | 'approve_always' | 'deny',
+    reason?: string,
   ) => Promise<void>;
 }) {
   const meta = statusMeta(approval);
+  const [denyReason, setDenyReason] = useState('');
   const argsPreview =
     approval.redactedArgs === null || approval.redactedArgs === undefined
       ? null
@@ -215,25 +222,53 @@ function ApprovalRow({
           )}
         </div>
         {approval.status === 'pending' && (
-          <div className="flex shrink-0 flex-wrap gap-1.5">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void onDecide(approval.id, 'approve_once')}
-              className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2 py-1 text-[10px] font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
-            >
-              {busy ? <Loader2 className="h-3 w-3 animate-spin" /> : <Check className="h-3 w-3" />}
-              Approve
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void onDecide(approval.id, 'deny')}
-              className="inline-flex items-center gap-1 rounded-lg border border-rose-600/40 px-2 py-1 text-[10px] font-medium text-rose-700 hover:bg-rose-500/10 disabled:opacity-50 dark:text-rose-400"
-            >
-              <X className="h-3 w-3" />
-              Deny
-            </button>
+          <div className="flex shrink-0 flex-col items-end gap-1.5">
+            <input
+              type="text"
+              value={denyReason}
+              onChange={(e) => setDenyReason(e.target.value)}
+              placeholder="Denial reason (optional)"
+              aria-label={`Denial reason for ${approval.toolName}`}
+              className="w-44 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-[10px] text-[var(--text-primary)] focus:border-rose-500 focus:outline-none"
+            />
+            <div className="flex flex-wrap justify-end gap-1.5">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void onDecide(approval.id, 'approve_once')}
+                className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2 py-1 text-[10px] font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+              >
+                {busy ? <Loader2 className="h-3 w-3 animate-spin" /> : <Check className="h-3 w-3" />}
+                Approve
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void onDecide(approval.id, 'approve_session')}
+                className="inline-flex items-center gap-1 rounded-lg border border-emerald-600/40 px-2 py-1 text-[10px] font-medium text-emerald-700 hover:bg-emerald-500/10 disabled:opacity-50 dark:text-emerald-400"
+              >
+                <Check className="h-3 w-3" />
+                Session
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void onDecide(approval.id, 'approve_always')}
+                className="inline-flex items-center gap-1 rounded-lg border border-emerald-600/40 px-2 py-1 text-[10px] font-medium text-emerald-700 hover:bg-emerald-500/10 disabled:opacity-50 dark:text-emerald-400"
+              >
+                <Check className="h-3 w-3" />
+                Always
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void onDecide(approval.id, 'deny', denyReason.trim() || undefined)}
+                className="inline-flex items-center gap-1 rounded-lg border border-rose-600/40 px-2 py-1 text-[10px] font-medium text-rose-700 hover:bg-rose-500/10 disabled:opacity-50 dark:text-rose-400"
+              >
+                <X className="h-3 w-3" />
+                Deny
+              </button>
+            </div>
           </div>
         )}
       </div>

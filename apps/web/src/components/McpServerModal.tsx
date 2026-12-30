@@ -36,6 +36,13 @@ interface EntryRow {
   storedSecret: boolean;
 }
 
+interface ToolPolicyRow {
+  /** Local-only stable row id so editing a name doesn't remount the input. */
+  rowId: string;
+  name: string;
+  policy: McpToolPolicy;
+}
+
 interface ServerFormState {
   scope: 'global' | 'project';
   projectId: string;
@@ -48,7 +55,7 @@ interface ServerFormState {
   enabled: boolean;
   allowInPlanMode: boolean;
   approvalMode: McpApprovalMode;
-  toolPolicies: McpToolPolicyEntry[];
+  toolPolicies: ToolPolicyRow[];
   allowDelegation: boolean;
   delegatedToolPrefix: string;
   delegatedAllowedTools: DelegatedAllowedTool[];
@@ -94,7 +101,11 @@ function buildInitialState(
       enabled: editing.enabled,
       allowInPlanMode: editing.allowInPlanMode,
       approvalMode: editing.approvalMode ?? 'off',
-      toolPolicies: (editing.toolPolicies ?? []).map((t) => ({ ...t })),
+      toolPolicies: (editing.toolPolicies ?? []).map((t) => ({
+        rowId: nextRowId(),
+        name: t.name,
+        policy: t.policy,
+      })),
       allowDelegation: editing.allowDelegation ?? false,
       delegatedToolPrefix: editing.delegatedToolPrefix ?? '',
       delegatedAllowedTools: (editing.delegatedAllowedTools ?? []).map((t) => ({ ...t })),
@@ -337,7 +348,9 @@ export function McpServerModal({
           enabled: form.enabled,
           allowInPlanMode: form.allowInPlanMode,
           approvalMode: form.approvalMode,
-          toolPolicies: form.toolPolicies.filter((t) => t.name.trim()),
+          toolPolicies: form.toolPolicies
+            .filter((t) => t.name.trim())
+            .map(({ name, policy }) => ({ name, policy })),
           ...(isStreamableHttp
             ? {
                 allowDelegation: form.allowDelegation,
@@ -370,7 +383,9 @@ export function McpServerModal({
         enabled: form.enabled,
         allowInPlanMode: form.allowInPlanMode,
         approvalMode: form.approvalMode,
-        toolPolicies: form.toolPolicies.filter((t) => t.name.trim()),
+        toolPolicies: form.toolPolicies
+          .filter((t) => t.name.trim())
+          .map(({ name, policy }) => ({ name, policy })),
         ...(isStreamableHttp
           ? {
               allowDelegation: form.allowDelegation,
@@ -740,7 +755,7 @@ export function McpServerModal({
                       patch({
                         toolPolicies: [
                           ...form.toolPolicies,
-                          { name: '', policy: 'write' as McpToolPolicy },
+                          { rowId: nextRowId(), name: '', policy: 'write' as McpToolPolicy },
                         ],
                       })
                     }
@@ -761,7 +776,7 @@ export function McpServerModal({
                 ) : (
                   <div className="max-h-44 space-y-1 overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2">
                     {form.toolPolicies.map((entry, idx) => (
-                      <div key={`${entry.name}-${idx}`} className="flex items-center gap-1.5">
+                      <div key={entry.rowId} className="flex items-center gap-1.5">
                         <input
                           type="text"
                           value={entry.name}

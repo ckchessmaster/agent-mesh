@@ -4,7 +4,10 @@ import { apiClient } from '../api/client';
 import {
   applyStreamEvent,
   createInitialStreamState,
+  liveMcpApprovalFromDto,
+  mergeHydratedMcpApprovals,
   SSE_EVENT_TYPES,
+  type LiveMcpApproval,
   type LiveStreamState,
 } from './streamReducer';
 
@@ -28,11 +31,15 @@ type ReducerAction =
   | { type: 'reset' }
   | { type: 'reset_context_usage' }
   | { type: 'event'; event: RunnerTurnEvent }
-  | { type: 'events'; events: RunnerTurnEvent[] };
+  | { type: 'events'; events: RunnerTurnEvent[] }
+  | { type: 'hydrate_mcp_approvals'; approvals: LiveMcpApproval[] };
 
 function reducer(state: LiveStreamState, action: ReducerAction): LiveStreamState {
   if (action.type === 'reset') {
     return createInitialStreamState();
+  }
+  if (action.type === 'hydrate_mcp_approvals') {
+    return mergeHydratedMcpApprovals(state, action.approvals);
   }
   if (action.type === 'reset_context_usage') {
     // The server-hydrated snapshot now includes every turn recorded so far,
@@ -120,6 +127,7 @@ export function useSessionStream(
   const lastEventIdRef = useRef<string | null>(null);
   const prevSessionIdRef = useRef<string | null>(null);
   const hasConnectedRef = useRef(false);
+  const hydrateApprovalsRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     if (prevSessionIdRef.current !== sessionId) {
@@ -226,6 +234,26 @@ export function useSessionStream(
       }, delayMs);
     };
 
+    // Hydrate approval cards from the server on every stream open (initial
+    // connect and each reconnect): pending approvals must survive page
+    // refreshes, Web Push deep links, and SSE replay-buffer overflow, none of
+    // which guarantee the `mcp_approval_requested` frame is still observable.
+    const hydrateMcpApprovals = async () => {
+      try {
+        const dtos = await apiClient.listMcpApprovals({ sessionId, limit: 50 });
+        if (cancelled) return;
+        dispatch({
+          type: 'hydrate_mcp_approvals',
+          approvals: dtos.map(liveMcpApprovalFromDto),
+        });
+      } catch {
+        // Best-effort: the next reconnect (or a manual refresh) retries.
+      }
+    };
+    hydrateApprovalsRef.current = () => {
+      void hydrateMcpApprovals();
+    };
+
     const connect = () => {
       if (cancelled) return;
       if (reconnectTimer !== null) {
@@ -254,6 +282,7 @@ export function useSessionStream(
         hasConnectedRef.current = true;
         attempt = 0;
         setConnectionState('connected');
+        void hydrateMcpApprovals();
         callbacksRef.current.onOpen?.({ isReconnect });
       };
 
@@ -356,6 +385,7 @@ export function useSessionStream(
 
     return () => {
       cancelled = true;
+      hydrateApprovalsRef.current = null;
       // Flush any buffered deltas before tearing down so token rotation for
       // the same sessionId never drops chunks or advances lastEventId past them.
       flushPendingDeltas();
@@ -377,9 +407,15 @@ export function useSessionStream(
     dispatch({ type: 'reset_context_usage' });
   }, []);
 
+  /** Manually re-fetch server approval records into stream state. */
+  const refreshMcpApprovals = useCallback(() => {
+    hydrateApprovalsRef.current?.();
+  }, []);
+
   return {
     streamState: state,
     connectionState,
     resetContextUsage,
+    refreshMcpApprovals,
   };
 }

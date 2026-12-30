@@ -4,6 +4,7 @@ import {
   upsertActivityToolCall,
   upsertActivityToolResult,
   type HarnessType,
+  type McpApprovalRequestDto,
   type MessageActivityItem,
   type RoutingTier,
   type RunnerTurnEvent,
@@ -419,6 +420,13 @@ export function applyStreamEvent(state: LiveStreamState, event: RunnerTurnEvent)
         streamingThought: '',
         liveToolCalls: [],
         activity: [],
+        // A cancelled turn can never receive an approval decision: mark any
+        // pending MCP approval cards cancelled so they stop being actionable
+        // (mirrors turn_failed). The server also cancels the underlying
+        // request; this keeps the UI consistent even if that event is missed.
+        mcpApprovals: state.mcpApprovals.map((a) =>
+          a.status === 'pending' ? { ...a, status: 'cancelled' as const } : a,
+        ),
         cancelledTurnIds: recordCancelledTurnId(state.cancelledTurnIds, event.turnId),
         lastError: event.superseded
           ? null
@@ -498,4 +506,58 @@ export function applyStreamEvent(state: LiveStreamState, event: RunnerTurnEvent)
     default:
       return state;
   }
+}
+
+/** Maps a server approval record (`GET /api/mcp-approvals`) to live card state. */
+export function liveMcpApprovalFromDto(dto: McpApprovalRequestDto): LiveMcpApproval {
+  return {
+    requestId: dto.id,
+    turnId: dto.turnId,
+    serverId: dto.serverId,
+    serverName: dto.serverName,
+    toolName: dto.toolName,
+    argsHash: dto.argsHash,
+    redactedArgs: dto.redactedArgs ?? null,
+    status: dto.status,
+    decision: dto.decision ?? undefined,
+    reason: dto.reason ?? undefined,
+    expiresAt: dto.expiresAt,
+    timestamp: dto.createdAt,
+  };
+}
+
+/**
+ * Merges server-hydrated approval records into stream state. Used on session
+ * load/switch and after SSE reconnects so pending approval cards survive page
+ * refreshes, Web Push deep links, and replay-buffer overflow — none of which
+ * guarantee the `mcp_approval_requested` frame is still observable. The server
+ * is authoritative: existing cards get their outcome refreshed, and records
+ * not yet seen are appended.
+ */
+export function mergeHydratedMcpApprovals(
+  state: LiveStreamState,
+  hydrated: readonly LiveMcpApproval[],
+): LiveStreamState {
+  if (hydrated.length === 0) return state;
+  let mcpApprovals = state.mcpApprovals;
+  const known = new Set(mcpApprovals.map((a) => a.requestId));
+  for (const record of hydrated) {
+    if (known.has(record.requestId)) {
+      // Already on the card list: the server is authoritative about the
+      // outcome (e.g. decided in another tab while this SSE frame was missed).
+      mcpApprovals = mcpApprovals.map((a) =>
+        a.requestId === record.requestId
+          ? { ...a, status: record.status, decision: record.decision, reason: record.reason }
+          : a,
+      );
+      continue;
+    }
+    // Only pending records are appended: hydrated history must not clutter
+    // chat with old resolved cards the stream never showed.
+    if (record.status !== 'pending') continue;
+    known.add(record.requestId);
+    mcpApprovals = [...mcpApprovals.slice(-19), record];
+  }
+  if (mcpApprovals === state.mcpApprovals) return state;
+  return { ...state, mcpApprovals };
 }

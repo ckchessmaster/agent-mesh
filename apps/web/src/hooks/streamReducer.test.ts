@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import type { RunnerTurnEvent } from '@agentmesh/shared';
+import type { McpApprovalRequestDto, RunnerTurnEvent } from '@agentmesh/shared';
 import {
   applyStreamEvent,
   createInitialStreamState,
+  liveMcpApprovalFromDto,
+  mergeHydratedMcpApprovals,
   SSE_EVENT_TYPES,
 } from './streamReducer';
 
@@ -650,5 +652,69 @@ describe('streamReducer MCP approval gates', () => {
       error: 'boom',
     });
     expect(state.mcpApprovals[0]?.status).toBe('cancelled');
+  });
+
+  it('cancels pending approval cards on turn_cancelled so they stop being actionable', () => {
+    let state = applyStreamEvent(createInitialStreamState(), requested);
+    state = applyStreamEvent(state, {
+      type: 'turn_cancelled',
+      sessionId: 's1',
+      turnId: 't1',
+      timestamp: TS,
+      reason: 'user stop',
+    });
+    expect(state.mcpApprovals[0]?.status).toBe('cancelled');
+    expect(state.isStreaming).toBe(false);
+    expect(state.activeTurnId).toBeNull();
+  });
+
+  it('hydrates pending approval cards from server records on session load/reconnect', () => {
+    const dto: McpApprovalRequestDto = {
+      id: 'req-hydrated',
+      sessionId: 's1',
+      turnId: 't1',
+      serverId: 'srv-1',
+      serverName: 'github-mcp',
+      toolName: 'create_issue',
+      argsHash: 'b'.repeat(64),
+      redactedArgs: { title: 'Hydrated' },
+      status: 'pending',
+      decision: null,
+      reason: null,
+      outcome: null,
+      createdAt: TS,
+      decidedAt: null,
+      expiresAt: '2026-12-01T15:10:00.000Z',
+    };
+    const live = liveMcpApprovalFromDto(dto);
+    expect(live).toMatchObject({
+      requestId: 'req-hydrated',
+      serverName: 'github-mcp',
+      toolName: 'create_issue',
+      status: 'pending',
+    });
+
+    // Fresh state: hydration appends the card (survives a page refresh / push
+    // deep link where the SSE request frame is no longer observable).
+    let state = mergeHydratedMcpApprovals(createInitialStreamState(), [live]);
+    expect(state.mcpApprovals).toHaveLength(1);
+    expect(state.mcpApprovals[0]?.requestId).toBe('req-hydrated');
+
+    // Re-hydration must not duplicate a card already seen on the stream.
+    state = mergeHydratedMcpApprovals(
+      applyStreamEvent(createInitialStreamState(), requested),
+      [live],
+    );
+    expect(state.mcpApprovals).toHaveLength(2);
+
+    // Server is authoritative: a resolved record refreshes an existing card.
+    const resolved: McpApprovalRequestDto = { ...dto, id: 'req-1', status: 'approved', decision: 'approve_once' };
+    state = mergeHydratedMcpApprovals(
+      applyStreamEvent(createInitialStreamState(), requested),
+      [liveMcpApprovalFromDto(resolved)],
+    );
+    expect(state.mcpApprovals).toHaveLength(1);
+    expect(state.mcpApprovals[0]?.status).toBe('approved');
+    expect(state.mcpApprovals[0]?.decision).toBe('approve_once');
   });
 });

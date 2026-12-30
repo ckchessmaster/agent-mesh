@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { PassThrough } from 'node:stream';
 import { describe, expect, it } from 'vitest';
 import { canonicalizeMcpArgsJson } from '@agentmesh/shared';
 import {
@@ -10,8 +11,10 @@ import {
   type UpstreamToolDefinition,
   type UpstreamToolResult,
   computeProxyArgsHash,
+  createUpstreamMcpClient,
   parseMcpApprovalProxyCliArgs,
   parseMcpApprovalProxyConfig,
+  safeStdioWrite,
 } from './approval-proxy.js';
 
 // ---------------------------------------------------------------------------
@@ -71,6 +74,9 @@ class FakeApprovalApi implements McpApprovalApiClient {
   /** Scripted responses: one per create() call; last one repeats. */
   responses: ApprovalApiRecord[] = [];
   waitScript: Array<'approved' | 'denied' | 'expired' | 'pending-timeout'> = [];
+  /** When > 0, wait() throws (simulating 401/5xx/unreachable) instead of resolving. */
+  failWaits = 0;
+  waitCalls = 0;
 
   private makeRecord(id: string, status: ApprovalApiRecord['status'], argsHash: string): ApprovalApiRecord {
     return {
@@ -97,6 +103,11 @@ class FakeApprovalApi implements McpApprovalApiClient {
   }
 
   async wait(id: string): Promise<ApprovalApiRecord | null> {
+    this.waitCalls += 1;
+    if (this.failWaits > 0) {
+      this.failWaits -= 1;
+      throw new Error('approval API unreachable (503)');
+    }
     const script = this.waitScript.shift() ?? 'pending-timeout';
     const argsHash =
       this.created.find((c) => c.toolName)?.argsHash ?? 'x'.repeat(64);
@@ -448,5 +459,97 @@ describe('McpApprovalProxy gating', () => {
     expect(ping?.result).toEqual({});
     const notification = await proxy.handleRequest({ method: 'notifications/initialized' });
     expect(notification).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Poll-loop resilience (backoff on wait() failures, deadline enforcement)
+// ---------------------------------------------------------------------------
+
+describe('runGatedCall poll loop', () => {
+  it('backs off instead of tight-looping when wait() keeps failing', async () => {
+    const { proxy, upstream, approvalApi } = makeProxy(baseConfig());
+    // Every poll fails immediately (simulating 401/5xx/unreachable server).
+    approvalApi.failWaits = 100;
+    approvalApi.responses = [
+      {
+        id: 'req-flaky',
+        status: 'pending',
+        decision: null,
+        reason: null,
+        argsHash: 'x'.repeat(64),
+        // Deadline lands ~1s out (expiresAt + 5s grace): a zero-backoff loop
+        // would issue hundreds of polls in that window.
+        expiresAt: new Date(Date.now() - 4_000).toISOString(),
+      },
+    ];
+    const startedAt = Date.now();
+    const result = await proxy.callTool('write_file', {});
+    expectToolError(result, /expired/i);
+    expect(approvalApi.waitCalls).toBeGreaterThan(0);
+    // Exponential backoff (500ms base, clamped to remaining window) keeps the
+    // retry count to a small handful within the ~1s deadline.
+    expect(approvalApi.waitCalls).toBeLessThanOrEqual(6);
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(500);
+    expect(upstream.calls).toHaveLength(0);
+  }, 15_000);
+
+  it('expires without polling when the approval window already elapsed', async () => {
+    const { proxy, approvalApi } = makeProxy(baseConfig());
+    approvalApi.responses = [
+      {
+        id: 'req-past',
+        status: 'pending',
+        decision: null,
+        reason: null,
+        argsHash: 'x'.repeat(64),
+        expiresAt: new Date(Date.now() - 60_000).toISOString(),
+      },
+    ];
+    const result = await proxy.callTool('write_file', {});
+    // The deadline check runs BEFORE the first poll, so an already-expired
+    // window never touches the API.
+    expect(approvalApi.waitCalls).toBe(0);
+    expectToolError(result, /expired/i);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// stdio stdin EPIPE guards
+// ---------------------------------------------------------------------------
+
+describe('safeStdioWrite', () => {
+  it('refuses null/destroyed streams and contains synchronous write throws', () => {
+    expect(safeStdioWrite(null, '{}\n')).toBe(false);
+    expect(safeStdioWrite(undefined, '{}\n')).toBe(false);
+
+    const destroyed = new PassThrough();
+    destroyed.destroy();
+    expect(safeStdioWrite(destroyed, '{}\n')).toBe(false);
+
+    const throwing = new PassThrough();
+    throwing.write = (() => {
+      throw new Error('EPIPE');
+    }) as unknown as typeof throwing.write;
+    expect(safeStdioWrite(throwing, '{}\n')).toBe(false);
+
+    const healthy = new PassThrough();
+    expect(safeStdioWrite(healthy, '{"jsonrpc":"2.0"}\n')).toBe(true);
+  });
+});
+
+describe('StdioUpstreamClient stdin error guard', () => {
+  it('rejects cleanly (without crashing the process) when the upstream exits mid-write', async () => {
+    // The child exits immediately. Depending on timing, the proxy either
+    // observes a destroyed stdin, gets an async EPIPE 'error' event on stdin,
+    // or sees the child exit — every path must settle the pending request
+    // with an UpstreamError instead of an unhandled stream 'error' crash.
+    const client = createUpstreamMcpClient({
+      transport: 'stdio',
+      command: process.execPath,
+      args: ['-e', 'process.exit(0)'],
+    });
+    await expect(client.initialize()).rejects.toThrow(/exited|stdin error|closed/i);
+    await client.close().catch(() => undefined);
   });
 });

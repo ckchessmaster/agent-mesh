@@ -27,6 +27,13 @@ export const APPROVAL_PROXY_PROTOCOL_VERSION = '2024-11-05';
 const APPROVAL_WAIT_POLL_MS = 25_000;
 /** Grace added past `expiresAt` before the proxy gives up (server expiry). */
 const APPROVAL_EXPIRY_GRACE_MS = 5_000;
+/**
+ * Exponential backoff base/cap for approval `wait()` failures (401/5xx /
+ * unreachable server). Without it an immediately-failing poll tight-loops the
+ * API until the deadline; the cap keeps retries gentle on long windows.
+ */
+const APPROVAL_POLL_BACKOFF_BASE_MS = 500;
+const APPROVAL_POLL_BACKOFF_MAX_MS = 8_000;
 /** Upstream request timeout for tools/call forwarding. */
 const UPSTREAM_CALL_TIMEOUT_MS = 300_000;
 const UPSTREAM_LIST_TIMEOUT_MS = 60_000;
@@ -228,6 +235,10 @@ function raceTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): 
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer)) as Promise<T>;
 }
 
+function sleep(ms: number): Promise<void> {
+  return ms > 0 ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.resolve();
+}
+
 // -- stdio ------------------------------------------------------------------
 
 /**
@@ -254,12 +265,35 @@ const RUNNER_SECRET_ENV_KEYS = [
   'AGENTMESH_MEMORY_TURN_TOKEN',
 ] as const;
 
+/**
+ * Writes one JSON-RPC line to the upstream stdin. Returns false (instead of
+ * throwing or crashing) when the stream is gone: destroyed/unwritable streams
+ * are refused up front and synchronous write throws are contained. Async
+ * EPIPE/ERR_STREAM_DESTROYED 'error' events are handled by the stdin error
+ * guard attached in {@link StdioUpstreamClient.ensureChild} — an unhandled
+ * stream 'error' event would take down the whole runner process.
+ */
+export function safeStdioWrite(
+  stdin: Writable | null | undefined,
+  line: string,
+): boolean {
+  if (!stdin || stdin.destroyed || !stdin.writable) return false;
+  try {
+    stdin.write(line);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 class StdioUpstreamClient implements UpstreamMcpClient {
   private child: ChildProcess | null = null;
   private stdoutBuffer = '';
   private stderrTail = '';
   private nextId = 1;
   private closed = false;
+  /** Set when the stdin stream emits an error (e.g. EPIPE after upstream exit). */
+  private stdinErrored = false;
   private pending = new Map<
     number,
     { resolve: (value: JsonRpcResponse) => void; reject: (err: Error) => void }
@@ -309,6 +343,16 @@ class StdioUpstreamClient implements UpstreamMcpClient {
     child.stderr?.on('data', (chunk: string) => {
       this.stderrTail = (this.stderrTail + chunk).slice(-2000);
     });
+    // Guard stdin against EPIPE/ERR_STREAM_DESTROYED: if the upstream exits
+    // mid-write, the stream emits an async 'error' event. Without a listener
+    // that event is unhandled and crashes the whole proxy (and the runner
+    // daemon in vitest). Recording it + settling pending requests fails the
+    // in-flight call cleanly instead.
+    child.stdin?.on('error', (err: Error) => {
+      this.stdinErrored = true;
+      this.stderrTail = (this.stderrTail + `\nstdin error: ${err.message}`).slice(-2000);
+      this.settleAll(new UpstreamError(`Upstream MCP server stdin error: ${err.message}`));
+    });
     child.once('error', (err) => {
       this.settleAll(new UpstreamError(`Failed to launch upstream MCP server: ${err.message}`));
     });
@@ -334,13 +378,16 @@ class StdioUpstreamClient implements UpstreamMcpClient {
 
   private request(method: string, params: Record<string, unknown>, timeoutMs: number): Promise<JsonRpcResponse> {
     const child = this.ensureChild();
-    if (this.closed || !child.stdin?.writable) {
+    if (this.closed || this.stdinErrored || !child.stdin?.writable) {
       return Promise.reject(new UpstreamError('Upstream MCP session is closed.'));
     }
     const id = this.nextId++;
     const pending = new Promise<JsonRpcResponse>((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
-      child.stdin!.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+      if (!safeStdioWrite(child.stdin, `${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`)) {
+        this.pending.delete(id);
+        reject(new UpstreamError('Upstream MCP session is closed.'));
+      }
     });
     return raceTimeout(pending, timeoutMs, method).catch((err: unknown) => {
       // Ensure a timed-out request never leaves a dangling waiter.
@@ -351,8 +398,10 @@ class StdioUpstreamClient implements UpstreamMcpClient {
 
   private notify(method: string): void {
     const child = this.child;
-    if (!child || this.closed || !child.stdin?.writable) return;
-    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method })}\n`);
+    if (!child || this.closed || this.stdinErrored) return;
+    // Fire-and-forget: a failed write is surfaced by the next request()'s
+    // rejection or the stdin error guard, never by an uncaught throw here.
+    safeStdioWrite(child.stdin, `${JSON.stringify({ jsonrpc: '2.0', method })}\n`);
   }
 
   async initialize(): Promise<void> {
@@ -1153,11 +1202,20 @@ export class McpApprovalProxy {
       ? expiresAtMs + APPROVAL_EXPIRY_GRACE_MS
       : Date.now() + APPROVAL_WAIT_POLL_MS;
     let status = record.status;
+    let consecutiveFailures = 0;
     while (status === 'pending') {
+      // Deadline check runs BEFORE every poll (not just after failures) so a
+      // server that keeps answering `pending` can never hold the loop open
+      // past the approval window.
+      if (Date.now() >= deadline) {
+        status = 'expired';
+        break;
+      }
       const remaining = Math.max(1_000, deadline - Date.now());
       const pollMs = Math.min(APPROVAL_WAIT_POLL_MS, remaining);
       try {
         const next = await this.approvalApi.wait(record.id, pollMs);
+        consecutiveFailures = 0;
         if (!next) {
           status = 'cancelled';
           break;
@@ -1165,11 +1223,20 @@ export class McpApprovalProxy {
         status = next.status;
         record = next;
       } catch {
-        // Transient poll failure: keep polling until the deadline.
+        // Transient poll failure (401/5xx/unreachable): back off exponentially
+        // instead of tight-looping the API until the deadline, then fail
+        // closed if the window has run out.
         if (Date.now() >= deadline) {
           status = 'expired';
           break;
         }
+        consecutiveFailures += 1;
+        const backoffMs = Math.min(
+          APPROVAL_POLL_BACKOFF_BASE_MS * 2 ** (consecutiveFailures - 1),
+          APPROVAL_POLL_BACKOFF_MAX_MS,
+        );
+        const remainingAfterFailure = deadline - Date.now();
+        await sleep(Math.min(backoffMs, Math.max(0, remainingAfterFailure)));
       }
     }
 
