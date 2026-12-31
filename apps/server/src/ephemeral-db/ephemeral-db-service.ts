@@ -672,7 +672,7 @@ export class EphemeralDbService {
       };
     } catch (err) {
       const sanitized = sanitizePgError(err, [this.deps.config.adminUrl ?? '']);
-      await this.deps.store.markDropFailed(lease.id, sanitized);
+      await this.deps.store.markDropFailed(lease.id, sanitized, this.getNow().toISOString());
       this.deps.logger?.warn?.(
         { leaseId: lease.id, dbName: lease.dbName, error: sanitized },
         'ephemeral_db_drop_failed',
@@ -687,10 +687,20 @@ export class EphemeralDbService {
     }
   }
 
-  async dropSessionLeases(sessionId: string): Promise<void> {
+  async listSessionLeases(sessionId: string): Promise<EphemeralDbLeaseDto[]> {
+    if (!this.isConfigured()) return [];
+    return this.deps.store.listActiveBySession(sessionId);
+  }
+
+  async dropSessionLeases(
+    sessionId: string,
+    preloadedLeases?: readonly unknown[],
+  ): Promise<void> {
     this.sessionCreds.delete(sessionId);
     if (!this.isConfigured()) return;
-    const leases = await this.deps.store.listActiveBySession(sessionId);
+    const leases = preloadedLeases
+      ? (preloadedLeases as EphemeralDbLeaseDto[])
+      : await this.deps.store.listActiveBySession(sessionId);
     for (const lease of leases) {
       await this.dropLease(lease).catch((err) => {
         this.deps.logger?.warn?.(

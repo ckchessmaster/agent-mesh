@@ -98,9 +98,9 @@ export class EphemeralDbReaper {
 
       for (const lease of expired) {
         // Never drop an active lease out from under an actively running turn;
-        // leases already committed to `dropping` must always finish tearing down.
+        // leases already committed to `dropping` or `drop_failed` must finish tearing down.
         if (
-          lease.status !== 'dropping' &&
+          lease.status === 'active' &&
           lease.sessionId &&
           this.opts.isSessionTurnActive?.(lease.sessionId)
         ) {

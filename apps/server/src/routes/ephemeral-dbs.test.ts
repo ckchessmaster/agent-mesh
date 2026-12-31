@@ -108,4 +108,63 @@ describe('Runner ephemeral DB routes (/api/runner/ephemeral-dbs)', () => {
 
     await app.close();
   });
+
+  it('DELETE /api/sessions/:id snapshots leases before sessionStore.delete() clears session_id', async () => {
+    const { registerSessionRoutes } = await import('./sessions.js');
+    const { InMemorySessionStore } = await import('../sessions/session-store.js');
+    const { SessionEventBus } = await import('../sessions/event-bus.js');
+
+    const callOrder: string[] = [];
+    const sessionStore = new InMemorySessionStore();
+    const created = await sessionStore.create({
+      id: 'sess-delete-order',
+      title: 'To delete',
+      mode: 'autopilot',
+      phase: 'implement',
+      status: 'idle',
+    });
+    const origDelete = sessionStore.delete.bind(sessionStore);
+    sessionStore.delete = async (id: string) => {
+      callOrder.push(`delete:${id}`);
+      return origDelete(id);
+    };
+
+    const fakeLease = { id: 'lease-1', dbName: 'agentmesh_test_0123456789abcdef' };
+    const droppedWith: unknown[] = [];
+    const app = Fastify();
+    registerSessionRoutes(app, {
+      sessionStore,
+      orchestrator: {} as never,
+      eventBus: new SessionEventBus(),
+      ephemeralDbService: {
+        async listSessionLeases(sessionId: string) {
+          callOrder.push(`list:${sessionId}`);
+          return sessionId === created.id ? [fakeLease] : [];
+        },
+        async dropSessionLeases(sessionId: string, preloadedLeases?: unknown[]) {
+          callOrder.push(`drop:${sessionId}`);
+          droppedWith.push(preloadedLeases);
+        },
+      },
+    });
+    await app.ready();
+
+    // 404 delete must not call dropSessionLeases
+    const missing = await app.inject({ method: 'DELETE', url: '/api/sessions/nonexistent' });
+    expect(missing.statusCode).toBe(404);
+    expect(droppedWith).toHaveLength(0);
+
+    // 204 delete must list BEFORE delete and pass captured leases to dropSessionLeases
+    callOrder.length = 0;
+    const ok = await app.inject({ method: 'DELETE', url: `/api/sessions/${created.id}` });
+    expect(ok.statusCode).toBe(204);
+    expect(callOrder.slice(0, 3)).toEqual([
+      `list:${created.id}`,
+      `delete:${created.id}`,
+      `drop:${created.id}`,
+    ]);
+    expect(droppedWith[0]).toEqual([fakeLease]);
+
+    await app.close();
+  });
 });

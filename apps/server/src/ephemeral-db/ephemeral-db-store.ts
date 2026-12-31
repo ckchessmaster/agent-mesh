@@ -60,7 +60,11 @@ export interface EphemeralDbStore {
   refreshSessionLeases(sessionId: string, expiresAtIso: string, nowIso: string): Promise<number>;
   markDropping(id: string, nowIso?: string): Promise<EphemeralDbLeaseDto | null>;
   markDropped(id: string, droppedAtIso: string): Promise<EphemeralDbLeaseDto | null>;
-  markDropFailed(id: string, sanitizedError: string): Promise<EphemeralDbLeaseDto | null>;
+  markDropFailed(
+    id: string,
+    sanitizedError: string,
+    nowIso?: string,
+  ): Promise<EphemeralDbLeaseDto | null>;
 }
 
 type LeaseRow = typeof ephemeralDbLeases.$inferSelect;
@@ -180,19 +184,24 @@ export class DrizzleEphemeralDbStore implements EphemeralDbStore {
     nowIso: string,
     staleDroppingBeforeIso?: string,
   ): Promise<EphemeralDbLeaseDto[]> {
-    const expiredActiveOrFailed = and(
-      inArray(ephemeralDbLeases.status, ['active', 'drop_failed']),
-      lte(ephemeralDbLeases.expiresAt, new Date(nowIso)),
+    const nowDate = new Date(nowIso);
+    const activeExpired = and(
+      eq(ephemeralDbLeases.status, 'active'),
+      lte(ephemeralDbLeases.expiresAt, nowDate),
     );
+    // `drop_failed` leases are already committed to teardown and must be retried
+    // on the reaper schedule immediately rather than waiting for original TTL.
+    const dropFailed = eq(ephemeralDbLeases.status, 'drop_failed');
     const whereClause = staleDroppingBeforeIso
       ? or(
-          expiredActiveOrFailed,
+          activeExpired,
+          dropFailed,
           and(
             eq(ephemeralDbLeases.status, 'dropping'),
             lte(ephemeralDbLeases.lastUsedAt, new Date(staleDroppingBeforeIso)),
           ),
         )
-      : expiredActiveOrFailed;
+      : or(activeExpired, dropFailed);
     const rows = await this.db
       .select()
       .from(ephemeralDbLeases)
@@ -217,7 +226,8 @@ export class DrizzleEphemeralDbStore implements EphemeralDbStore {
   }
 
   async countActive(filter: { sessionId?: string; projectId?: string } = {}): Promise<number> {
-    const conditions = [inArray(ephemeralDbLeases.status, ['active', 'dropping'])];
+    // Include `drop_failed` because those DBs/roles are still live on CNPG until dropped.
+    const conditions = [inArray(ephemeralDbLeases.status, ['active', 'dropping', 'drop_failed'])];
     if (filter.sessionId) conditions.push(eq(ephemeralDbLeases.sessionId, filter.sessionId));
     if (filter.projectId) conditions.push(eq(ephemeralDbLeases.projectId, filter.projectId));
     const rows = await this.db
@@ -302,15 +312,26 @@ export class DrizzleEphemeralDbStore implements EphemeralDbStore {
     return row ? rowToDto(row) : null;
   }
 
-  async markDropFailed(id: string, sanitizedError: string): Promise<EphemeralDbLeaseDto | null> {
+  async markDropFailed(
+    id: string,
+    sanitizedError: string,
+    nowIso?: string,
+  ): Promise<EphemeralDbLeaseDto | null> {
     const existing = await this.getById(id);
     if (!existing) return null;
+    const nowDate = nowIso ? new Date(nowIso) : new Date();
+    const clampedExpiry =
+      Date.parse(existing.expiresAt) > nowDate.getTime()
+        ? nowDate
+        : new Date(existing.expiresAt);
     const [row] = await this.db
       .update(ephemeralDbLeases)
       .set({
         status: 'drop_failed',
         dropAttempts: existing.dropAttempts + 1,
         lastError: sanitizedError.slice(0, 500),
+        lastUsedAt: nowDate,
+        expiresAt: clampedExpiry,
       })
       .where(eq(ephemeralDbLeases.id, id))
       .returning();
@@ -396,7 +417,10 @@ export class InMemoryEphemeralDbStore implements EphemeralDbStore {
     const staleDroppingMs = staleDroppingBeforeIso ? Date.parse(staleDroppingBeforeIso) : null;
     return Array.from(this.items.values())
       .filter((item) => {
-        if (item.status === 'active' || item.status === 'drop_failed') {
+        if (item.status === 'drop_failed') {
+          return true;
+        }
+        if (item.status === 'active') {
           return Date.parse(item.expiresAt) <= nowMs;
         }
         if (item.status === 'dropping' && staleDroppingMs !== null) {
@@ -424,7 +448,13 @@ export class InMemoryEphemeralDbStore implements EphemeralDbStore {
   async countActive(filter: { sessionId?: string; projectId?: string } = {}): Promise<number> {
     let count = 0;
     for (const item of this.items.values()) {
-      if (item.status !== 'active' && item.status !== 'dropping') continue;
+      if (
+        item.status !== 'active' &&
+        item.status !== 'dropping' &&
+        item.status !== 'drop_failed'
+      ) {
+        continue;
+      }
       if (filter.sessionId && item.sessionId !== filter.sessionId) continue;
       if (filter.projectId && item.projectId !== filter.projectId) continue;
       count += 1;
@@ -489,12 +519,21 @@ export class InMemoryEphemeralDbStore implements EphemeralDbStore {
     return structuredClone(existing);
   }
 
-  async markDropFailed(id: string, sanitizedError: string): Promise<EphemeralDbLeaseDto | null> {
+  async markDropFailed(
+    id: string,
+    sanitizedError: string,
+    nowIso?: string,
+  ): Promise<EphemeralDbLeaseDto | null> {
     const existing = this.items.get(id);
     if (!existing) return null;
+    const effectiveNowIso = nowIso ?? new Date().toISOString();
     existing.status = 'drop_failed';
     existing.dropAttempts += 1;
     existing.lastError = sanitizedError.slice(0, 500);
+    existing.lastUsedAt = effectiveNowIso;
+    if (Date.parse(existing.expiresAt) > Date.parse(effectiveNowIso)) {
+      existing.expiresAt = effectiveNowIso;
+    }
     return structuredClone(existing);
   }
 }

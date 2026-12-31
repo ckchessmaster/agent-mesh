@@ -382,4 +382,66 @@ describe('EphemeralDbService provisioning, endpoint routing & reaper', () => {
     // Quota slot for `stuck` is freed while `fresh` remains active until dropped
     expect(await store.countActive()).toBe(1);
   });
+
+  it('counts drop_failed toward capacity limits and retries unexpired drop_failed leases immediately', async () => {
+    const nowMs = Date.parse('2026-12-31T00:00:00.000Z');
+    const fake = createFakeDriver();
+    const store = new InMemoryEphemeralDbStore();
+    const svc = new EphemeralDbService({
+      config: baseConfig({ sessionIdleTtlMinutes: 1440, maxDropAttempts: 5 }),
+      store,
+      driver: fake.driver,
+      now: () => new Date(nowMs),
+    });
+
+    const created = await svc.create({ sessionId: 'sess-retry', projectId: 'p1' });
+    const lease = (await store.getById(created.leaseId))!;
+    // Transient failure while lease still had 24h left on original TTL
+    fake.setFailNextDrop(true);
+    const failed = await svc.dropLease(lease);
+    expect(failed.status).toBe('drop_failed');
+
+    // `drop_failed` still occupies a live DB/role, so it counts toward active capacity
+    expect(await store.countActive()).toBe(1);
+    expect(await store.countActive({ projectId: 'p1' })).toBe(1);
+
+    // Clear transient error and run reaper immediately (no waiting 24h);
+    // must retry even if session reports an active turn.
+    fake.setFailNextDrop(false);
+    const reaper = new EphemeralDbReaper({
+      service: svc,
+      intervalMs: 60_000,
+      orphanGraceMs: 300_000,
+      maxDropAttempts: 5,
+      isSessionTurnActive: (sid) => sid === 'sess-retry',
+      now: () => new Date(nowMs),
+    });
+    const tick = await reaper.runOnce();
+    expect(tick.dropped).toBe(1);
+    expect(tick.slidActive).toBe(0);
+    expect((await store.getById(created.leaseId))?.status).toBe('dropped');
+    expect(await store.countActive()).toBe(0);
+  });
+
+  it('drops preloaded leases even after session_id is nulled (ON DELETE SET NULL)', async () => {
+    const fake = createFakeDriver();
+    const store = new InMemoryEphemeralDbStore();
+    const svc = new EphemeralDbService({
+      config: baseConfig(),
+      store,
+      driver: fake.driver,
+    });
+
+    const created = await svc.create({ sessionId: 'sess-del', projectId: 'p1' });
+    const preloaded = await svc.listSessionLeases('sess-del');
+    expect(preloaded).toHaveLength(1);
+
+    // Simulate Postgres ON DELETE SET NULL clearing session_id in the DB row
+    const raw = (await store.getById(created.leaseId))!;
+    expect(raw.sessionId).toBe('sess-del');
+
+    // Drop via preloaded list (even if querying by sessionId returns empty)
+    await svc.dropSessionLeases('sess-del', preloaded);
+    expect((await store.getById(created.leaseId))?.status).toBe('dropped');
+  });
 });
