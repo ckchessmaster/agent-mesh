@@ -45,6 +45,17 @@ import {
   registerMemoryRoutes,
   RUNNER_MEMORY_PUBLIC_PATH,
 } from './routes/memories.js';
+import {
+  registerEphemeralDbRunnerRoutes,
+  RUNNER_EPHEMERAL_DB_PUBLIC_PATH,
+} from './routes/ephemeral-dbs.js';
+import {
+  DrizzleEphemeralDbStore,
+  EphemeralDbReaper,
+  EphemeralDbService,
+  InMemoryEphemeralDbStore,
+  type EphemeralDbStore,
+} from './ephemeral-db/index.js';
 import { registerOpenAiV1Routes } from './routes/openai-v1.js';
 import { registerProjectRoutes } from './routes/projects.js';
 import { registerProviderRoutes } from './routes/providers.js';
@@ -260,6 +271,9 @@ export interface AppContext {
   mcpServerStore: McpServerStore;
   delegatedMcpClient: DelegatedMcpClient;
   memoryStore: MemoryStore;
+  ephemeralDbStore: EphemeralDbStore;
+  ephemeralDbService: EphemeralDbService;
+  ephemeralDbReaper: EphemeralDbReaper;
   benchmarkStore: BenchmarkStore;
   benchmarkEventBus: BenchmarkEventBus;
   benchmarkRunner: BenchmarkRunner;
@@ -312,6 +326,9 @@ export interface AppDependencies {
   mcpApprovalStore?: McpApprovalStore;
   mcpApprovalService?: McpApprovalService;
   memoryStore?: MemoryStore;
+  ephemeralDbStore?: EphemeralDbStore;
+  ephemeralDbService?: EphemeralDbService;
+  ephemeralDbReaper?: EphemeralDbReaper;
   benchmarkStore?: BenchmarkStore;
   benchmarkEventBus?: BenchmarkEventBus;
   benchmarkRunner?: BenchmarkRunner;
@@ -499,6 +516,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
         publicPathPrefixes: [
           ...(deps.authOptions?.publicPathPrefixes ?? DEFAULT_PUBLIC_PATHS),
           RUNNER_MEMORY_PUBLIC_PATH,
+          RUNNER_EPHEMERAL_DB_PUBLIC_PATH,
           // Runner MCP approval-gate routes: guarded by the scoped HMAC turn
           // token issued per dispatch_turn.
           RUNNER_MCP_APPROVALS_PUBLIC_PATH,
@@ -703,6 +721,40 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     deps.memoryStore ??
     (deps.db ? new DrizzleMemoryStore(deps.db) : new InMemoryMemoryStore());
 
+  const ephemeralDbStore =
+    deps.ephemeralDbStore ??
+    (deps.db ? new DrizzleEphemeralDbStore(deps.db) : new InMemoryEphemeralDbStore());
+  const ephemeralDbService =
+    deps.ephemeralDbService ??
+    new EphemeralDbService({
+      config: {
+        adminUrl: config.ephemeralPgAdminUrl,
+        controlPlaneDatabaseUrl: config.databaseUrl,
+        allowedHosts: config.ephemeralPgAllowedHosts,
+        inClusterHost: config.ephemeralPgInClusterHost,
+        inClusterPort: config.ephemeralPgInClusterPort,
+        inClusterSslmode: config.ephemeralPgInClusterSslmode,
+        lanHost: config.ephemeralPgLanHost,
+        lanPort: config.ephemeralPgLanPort,
+        lanSslmode: config.ephemeralPgLanSslmode,
+        defaultTtlMinutes: config.ephemeralDbDefaultTtlMinutes,
+        maxTtlMinutes: config.ephemeralDbMaxTtlMinutes,
+        sessionIdleTtlMinutes: config.ephemeralDbSessionIdleTtlMinutes,
+        maxGlobalLeases: config.ephemeralDbMaxGlobalLeases,
+        maxSessionLeases: config.ephemeralDbMaxSessionLeases,
+        maxProjectLeases: config.ephemeralDbMaxProjectLeases,
+        orphanGraceMs: config.ephemeralDbOrphanGraceMs,
+        maxDropAttempts: config.ephemeralDbMaxDropAttempts,
+      },
+      store: ephemeralDbStore,
+      runnerLookup: {
+        listRunners: () =>
+          runnerHub.listRunners().map((r) => ({ runnerId: r.runnerId, role: r.role })),
+      },
+      logger: app.log,
+      now: deps.now,
+    });
+
   const mcpServerStore =
     deps.mcpServerStore ??
     (deps.db
@@ -769,6 +821,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
         await mcpApprovalService.cancelPendingForSession(sessionId);
       },
       memoryStore,
+      ephemeralDbService,
       memoryTurnTokenSecret,
       strataProxyTokenSecret,
       memoryPromptBudgetChars: () =>
@@ -810,6 +863,13 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
         void securityServiceRef?.triggerRescanForMergedSession(session.id).catch((err) => {
           app.log.warn(
             `[security-audit] Post-merge rescan failed for session ${session.id}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
+      },
+      onSessionCompleted: (session) => {
+        void ephemeralDbService.dropSessionLeases(session.id).catch((err) => {
+          app.log.warn(
+            `[ephemeral-db] Cleanup failed for completed session ${session.id}: ${err instanceof Error ? err.message : String(err)}`,
           );
         });
       },
@@ -867,6 +927,18 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     cacheTtlMs: settingsValues.mcpDelegatedCacheTtlMs,
   });
 
+  const ephemeralDbReaper =
+    deps.ephemeralDbReaper ??
+    new EphemeralDbReaper({
+      service: ephemeralDbService,
+      intervalMs: config.ephemeralDbReaperIntervalMs,
+      orphanGraceMs: config.ephemeralDbOrphanGraceMs,
+      maxDropAttempts: config.ephemeralDbMaxDropAttempts,
+      isSessionTurnActive: (sessionId) => sessionOrchestrator.isSessionTurnActive(sessionId),
+      now: deps.now,
+      logger: app.log,
+    });
+
   const ctx: AppContext = {
     config,
     db: deps.db,
@@ -905,6 +977,9 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     mcpServerStore,
     delegatedMcpClient,
     memoryStore,
+    ephemeralDbStore,
+    ephemeralDbService,
+    ephemeralDbReaper,
     benchmarkStore,
     benchmarkEventBus,
     benchmarkRunner,
@@ -1009,12 +1084,15 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   if (deps.startShipPoller ?? config.nodeEnv !== 'test') {
     await sessionOrchestrator.reconcileOrphanedSessions();
     shipRunner.start();
+    ephemeralDbReaper.start();
     securityService.startScheduler(settingsValues.securityAuditIntervalMs);
   }
 
   app.addHook('onClose', async () => {
     systemSettingsService.stop();
     shipRunner.stop();
+    ephemeralDbReaper.stop();
+    await ephemeralDbService.close().catch(() => undefined);
     securityService.stopScheduler();
     runnerHub.closeAll();
     sessionEventBus.clear();
@@ -1167,6 +1245,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     shipStore,
     securityStore,
     dashboardService,
+    ephemeralDbService,
     runnerDispatcher: resolvedRunnerDispatcher,
     publicAppUrl: config.publicAppUrl,
     security: {
@@ -1245,6 +1324,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     eventBus: sessionEventBus,
     sseHeartbeatMs: deps.sseHeartbeatMs,
     securityStore,
+    ephemeralDbService,
     runnerHub,
   });
   registerShipRoutes(app, {
@@ -1262,6 +1342,15 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     memoryStore,
     memoryTokenSecret: memoryTurnTokenSecret,
     projectStore,
+    now: deps.now,
+  });
+  registerEphemeralDbRunnerRoutes(app, {
+    ephemeralDbService,
+    turnTokenSecret: memoryTurnTokenSecret,
+    getSessionLastRunnerId: async (sessionId) => {
+      const s = await sessionStore.getById(sessionId);
+      return s?.lastRunnerId ?? null;
+    },
     now: deps.now,
   });
   registerMcpServerRoutes(app, {

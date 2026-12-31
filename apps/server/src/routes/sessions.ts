@@ -153,6 +153,11 @@ export interface SessionRoutesDeps {
    * remediation session is deleted.
    */
   securityStore?: SecurityAuditStore;
+  /** Optional ephemeral test Postgres DB service for immediate archive/delete cleanup. */
+  ephemeralDbService?: {
+    listSessionLeases?: (sessionId: string) => Promise<unknown[]>;
+    dropSessionLeases: (sessionId: string, preloadedLeases?: unknown[]) => Promise<void>;
+  };
   /**
    * Used to tear down persistent Playwright browsers when a computer-use
    * session is archived or deleted, and for the manual close-browser endpoint.
@@ -274,14 +279,24 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRoutesD
     ) {
       deps.runnerHub.clearSessionRunner(session.id);
     }
-    // Archiving a session tears down its persistent automation browser.
+    // Archiving a session tears down its persistent automation browser and ephemeral test DBs.
     if (parsed.archivedAt) {
       closeSessionBrowser(session.id);
+      if (deps.ephemeralDbService) {
+        void deps.ephemeralDbService.dropSessionLeases(session.id).catch(() => undefined);
+      }
     }
     return { session };
   });
 
   app.delete<{ Params: { id: string } }>('/api/sessions/:id', async (request, reply) => {
+    // Capture session-bound leases BEFORE deleting the session row, because
+    // `ephemeral_db_leases.session_id` uses `ON DELETE SET NULL` — querying
+    // after delete would always return 0 rows and leak the databases until TTL.
+    const pendingLeases =
+      deps.ephemeralDbService?.listSessionLeases
+        ? await deps.ephemeralDbService.listSessionLeases(request.params.id).catch(() => undefined)
+        : undefined;
     const deleted = await deps.sessionStore.delete(request.params.id);
     if (!deleted) {
       return reply.code(404).send({ error: 'not_found', message: 'Session not found' });
@@ -294,6 +309,11 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRoutesD
       }
     }
     closeSessionBrowser(request.params.id);
+    if (deps.ephemeralDbService) {
+      void deps.ephemeralDbService
+        .dropSessionLeases(request.params.id, pendingLeases)
+        .catch(() => undefined);
+    }
     return reply.code(204).send();
   });
 

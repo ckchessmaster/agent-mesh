@@ -268,6 +268,7 @@ export const SessionStatusSchema = z.enum([
   'running',
   'waiting_user',
   'shipping',
+  'completed',
   'error',
   'archived',
 ]);
@@ -753,6 +754,87 @@ export const ProjectEnvVarSchema = z.object({
 });
 export type ProjectEnvVar = z.infer<typeof ProjectEnvVarSchema>;
 
+export const BLOCKED_EPHEMERAL_DB_ENV_VARS = new Set<string>([
+  'DATABASE_URL',
+  'PATH',
+  'HOME',
+  'USER',
+  'SHELL',
+  'TERM',
+  'TMP',
+  'TEMP',
+  'TMPDIR',
+  'PWD',
+  'OLDPWD',
+  'IFS',
+  'ENV',
+  'BASH_ENV',
+  'LD_PRELOAD',
+  'LD_LIBRARY_PATH',
+  'DYLD_INSERT_LIBRARIES',
+  'DYLD_LIBRARY_PATH',
+  'NODE_OPTIONS',
+  'NODE_PATH',
+  'NODE_ENV',
+  'PYTHONPATH',
+  'RUBYOPT',
+  'PERL5OPT',
+  'GIT_SSH_COMMAND',
+  'GIT_ASKPASS',
+  'GH_TOKEN',
+  'GITHUB_TOKEN',
+  'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_AUTH_TOKEN',
+  'OPENROUTER_API_KEY',
+  'API_KEY',
+  'RUNNER_TOKEN',
+  'RUNNER_TOKENS',
+  'RUNNER_SHARED_SECRET',
+  'STATIC_API_KEY',
+  'MASTER_ENCRYPTION_KEY',
+  'EPHEMERAL_PG_ADMIN_URL',
+  'AWS_ACCESS_KEY_ID',
+  'AWS_SECRET_ACCESS_KEY',
+  'S3_ACCESS_KEY',
+  'S3_SECRET_KEY',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'NO_PROXY',
+  'SSL_CERT_FILE',
+  'NODE_EXTRA_CA_CERTS',
+]);
+
+export const BLOCKED_EPHEMERAL_DB_ENV_PREFIXES = [
+  'AGENTMESH_',
+  'RUNNER_',
+  'EPHEMERAL_PG_',
+  'LD_',
+  'DYLD_',
+  'GIT_CONFIG_',
+] as const;
+
+export function isAllowedEphemeralDbEnvVar(name: string): boolean {
+  if (!/^[A-Z_][A-Z0-9_]*$/.test(name) || name.length > 64) {
+    return false;
+  }
+  if (BLOCKED_EPHEMERAL_DB_ENV_VARS.has(name)) {
+    return false;
+  }
+  return !BLOCKED_EPHEMERAL_DB_ENV_PREFIXES.some((prefix) => name.startsWith(prefix));
+}
+
+export const EphemeralDbEnvVarSchema = z
+  .string()
+  .trim()
+  .regex(/^[A-Z_][A-Z0-9_]*$/, 'Must be a valid uppercase environment variable name')
+  .max(64)
+  .refine(isAllowedEphemeralDbEnvVar, {
+    message:
+      'Reserved or sensitive env var names (such as DATABASE_URL, PATH, LD_PRELOAD, NODE_OPTIONS, RUNNER_*, AGENTMESH_*) are not allowed.',
+  });
+
 export const ProjectSchema = z.object({
   id: z.string().min(1),
   slug: z.string().min(1),
@@ -769,6 +851,8 @@ export const ProjectSchema = z.object({
   preferredRunner: RunnerTargetSchema.nullable().default(null),
   useWorktrees: z.boolean().default(true),
   securityScanEnabled: z.boolean().default(false),
+  ephemeralDbEnabled: z.boolean().default(false),
+  ephemeralDbEnvVar: EphemeralDbEnvVarSchema.default('TEST_DATABASE_URL'),
   pinned: z.boolean().default(false),
   archivedAt: z.string().datetime().nullable().optional(),
   createdAt: z.string().datetime(),
@@ -790,6 +874,8 @@ export const CreateProjectInputSchema = z.object({
   preferredRunner: RunnerTargetSchema.nullable().optional(),
   useWorktrees: z.boolean().optional(),
   securityScanEnabled: z.boolean().optional(),
+  ephemeralDbEnabled: z.boolean().optional(),
+  ephemeralDbEnvVar: EphemeralDbEnvVarSchema.optional(),
   repoIds: z.array(z.string().min(1)).optional(),
 });
 export type CreateProjectInput = z.infer<typeof CreateProjectInputSchema>;
@@ -808,6 +894,8 @@ export const UpdateProjectInputSchema = z.object({
   preferredRunner: RunnerTargetSchema.nullable().optional(),
   useWorktrees: z.boolean().optional(),
   securityScanEnabled: z.boolean().optional(),
+  ephemeralDbEnabled: z.boolean().optional(),
+  ephemeralDbEnvVar: EphemeralDbEnvVarSchema.optional(),
   pinned: z.boolean().optional(),
   archivedAt: z.string().datetime().nullable().optional(),
 });
@@ -1579,6 +1667,7 @@ export const RESERVED_MCP_SERVER_NAMES = [
   'agentmesh-desktop',
   'agentmesh-memory',
   'agentmesh-skills',
+  'agentmesh-ephemeral-db',
 ] as const;
 
 export const MCP_SERVER_NAME_MAX_LENGTH = 64;

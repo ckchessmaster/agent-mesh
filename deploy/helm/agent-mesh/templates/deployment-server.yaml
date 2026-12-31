@@ -102,6 +102,12 @@ spec:
                   name: {{ include "agent-mesh.secretName" . }}
                   key: AUTHENTIK_API_TOKEN
                   optional: true
+            - name: EPHEMERAL_PG_ADMIN_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "agent-mesh.secretName" . }}
+                  key: EPHEMERAL_PG_ADMIN_URL
+                  optional: true
             {{- range $name, $value := .Values.server.env }}
             - name: {{ $name }}
               value: {{ $value | quote }}

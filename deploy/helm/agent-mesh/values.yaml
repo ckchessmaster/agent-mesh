@@ -118,6 +118,25 @@ server:
       region: "us-east-1"
     vapid:
       subject: "mailto:admin@local.chriskingdon.com"
+    ephemeralDb:
+      # Explicit allowlist of non-prod Postgres host[:port] entries (comma-separated).
+      # Fail-closed: provisioner refuses DDL if empty or matching DATABASE_URL host:port.
+      allowedHosts: ""
+      inClusterHost: ""
+      inClusterPort: 5432
+      inClusterSslmode: "require"
+      lanHost: ""
+      lanPort: 5432
+      lanSslmode: "require"
+      defaultTtlMinutes: 60
+      maxTtlMinutes: 240
+      sessionIdleTtlMinutes: 1440
+      maxGlobalLeases: 20
+      maxSessionLeases: 3
+      maxProjectLeases: 10
+      reaperIntervalMs: 60000
+      orphanGraceMs: 300000
+      maxDropAttempts: 5
   # Extra plain environment variables injected into the server container
   env: {}
   # Hardened pod/container security contexts. readOnlyRootFilesystem requires
@@ -290,3 +309,34 @@ runner:
     prometheusUrl: "http://prometheus-operated.monitoring.svc.cluster.local:9090"
   # Extra plain environment variables injected into the runner container
   env: {}
+
+# Optional dedicated non-prod CloudNativePG cluster for ephemeral test databases.
+# PREREQUISITE: The CloudNativePG operator (postgresql.cnpg.io/v1 CRDs) MUST be
+# installed in the cluster before setting ephemeralDb.enabled=true.
+# NEVER expose port 5432 via public Ingress, Cloudflare Tunnel, or WAN port-forward.
+ephemeralDb:
+  enabled: false
+  clusterName: ""
+  instances: 1
+  imageName: "ghcr.io/cloudnative-pg/postgresql:17.2"
+  bootstrapDatabase: "ephemeral_admin"
+  bootstrapOwner: "agentmesh_provisioner"
+  secretName: ""
+  maxConnections: "150"
+  storage:
+    size: "10Gi"
+    storageClassName: "longhorn"
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+  lan:
+    enabled: false
+    serviceType: "LoadBalancer"
+    port: 5432
+    loadBalancerIP: ""
+    loadBalancerSourceRanges: []
+    annotations: {}

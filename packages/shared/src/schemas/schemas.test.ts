@@ -34,6 +34,9 @@ import {
   compareSemver,
   CreateCustomSkillSchema,
   CreateProjectInputSchema,
+  UpdateProjectInputSchema,
+  EphemeralDbEnvVarSchema,
+  isAllowedEphemeralDbEnvVar,
   CreateProviderAccountInputSchema,
   CreateRepoInputSchema,
   CreateRunnerTokenInputSchema,
@@ -2459,6 +2462,7 @@ describe('MCP server schemas', () => {
       'agentmesh-desktop',
       'agentmesh-memory',
       'agentmesh-skills',
+      'agentmesh-ephemeral-db',
     ]);
     expect(validateMcpServerName('github-mcp')).toBe('github-mcp');
     expect(validateMcpServerName('  Sentry.IO  ')).toBe('sentry.io');
@@ -2687,10 +2691,14 @@ describe('MCP key schemas', () => {
       'sessions:write',
       'mcp_servers:read',
       'mcp_servers:write',
+      'ephemeral_db:read',
+      'ephemeral_db:write',
       'mcp:delegate',
     ]);
     expect(McpKeyScopeSchema.parse('sessions:plan')).toBe('sessions:plan');
     expect(McpKeyScopeSchema.parse('memories:read')).toBe('memories:read');
+    expect(McpKeyScopeSchema.parse('ephemeral_db:read')).toBe('ephemeral_db:read');
+    expect(McpKeyScopeSchema.parse('ephemeral_db:write')).toBe('ephemeral_db:write');
     expect(() => McpKeyScopeSchema.parse('memories:nuke')).toThrow();
   });
 
@@ -2701,13 +2709,18 @@ describe('MCP key schemas', () => {
       'projects:read',
       'sessions:read',
       'mcp_servers:read',
+      'ephemeral_db:read',
     ]);
     expect(mcpKeyPresetScopes('agent')).toContain('memories:write');
     expect(mcpKeyPresetScopes('agent')).toContain('sessions:write');
+    expect(mcpKeyPresetScopes('agent')).toContain('ephemeral_db:read');
+    expect(mcpKeyPresetScopes('agent')).toContain('ephemeral_db:write');
     expect(mcpKeyPresetScopes('agent')).not.toContain('skills:write');
     expect(mcpKeyPresetScopes('planner')).toContain('sessions:plan');
     expect(mcpKeyPresetScopes('planner')).toContain('memories:write');
+    expect(mcpKeyPresetScopes('planner')).toContain('ephemeral_db:read');
     expect(mcpKeyPresetScopes('planner')).not.toContain('sessions:write');
+    expect(mcpKeyPresetScopes('planner')).not.toContain('ephemeral_db:write');
     // `full` intentionally excludes `mcp:delegate` (opt-in only, never implicit),
     // so it covers every scope except that one.
     expect(mcpKeyPresetScopes('full')).toHaveLength(MCP_KEY_SCOPES.length - 1);
@@ -2949,5 +2962,47 @@ describe('ShipPipelineDetails queue/coalesce metadata', () => {
     const minimal = ShipPipelineDetailsSchema.parse({});
     expect(minimal.releaseQueuedBehindRunId).toBeUndefined();
     expect(minimal.releaseCoalescedFromRunIds).toBeUndefined();
+  });
+});
+
+describe('EphemeralDbEnvVarSchema', () => {
+  it('allows safe test database env var names', () => {
+    expect(EphemeralDbEnvVarSchema.parse('TEST_DATABASE_URL')).toBe('TEST_DATABASE_URL');
+    expect(EphemeralDbEnvVarSchema.parse('TEST_POSTGRES_CONNECTION_STRING')).toBe(
+      'TEST_POSTGRES_CONNECTION_STRING',
+    );
+    expect(EphemeralDbEnvVarSchema.parse('BUDGET_TEST_DB_URL')).toBe('BUDGET_TEST_DB_URL');
+    expect(
+      CreateProjectInputSchema.parse({ name: 'Budget', ephemeralDbEnvVar: 'APP_TEST_PG_URL' })
+        .ephemeralDbEnvVar,
+    ).toBe('APP_TEST_PG_URL');
+  });
+
+  it('blocks DATABASE_URL and sensitive/runtime env vars', () => {
+    const blocked = [
+      'DATABASE_URL',
+      'PATH',
+      'HOME',
+      'LD_PRELOAD',
+      'LD_CUSTOM',
+      'DYLD_INSERT_LIBRARIES',
+      'NODE_OPTIONS',
+      'NODE_ENV',
+      'RUNNER_TOKEN',
+      'RUNNER_SHARED_SECRET',
+      'AGENTMESH_INTERNAL_KEY',
+      'EPHEMERAL_PG_ADMIN_URL',
+      'GITHUB_TOKEN',
+      'GIT_SSH_COMMAND',
+      'GIT_CONFIG_COUNT',
+      'OPENAI_API_KEY',
+      'lowercase_var',
+    ];
+    for (const name of blocked) {
+      expect(isAllowedEphemeralDbEnvVar(name), `expected ${name} to be blocked`).toBe(false);
+      expect(() => EphemeralDbEnvVarSchema.parse(name)).toThrow();
+      expect(() => CreateProjectInputSchema.parse({ name: 'Bad', ephemeralDbEnvVar: name })).toThrow();
+      expect(() => UpdateProjectInputSchema.parse({ ephemeralDbEnvVar: name })).toThrow();
+    }
   });
 });

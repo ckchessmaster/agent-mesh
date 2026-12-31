@@ -1618,6 +1618,21 @@ export const TurnMemoryContextSchema = z.object({
 export type TurnMemoryContext = z.infer<typeof TurnMemoryContextSchema>;
 
 /**
+ * Per-turn ephemeral test Postgres DB context. When `enabled`, the runner stages
+ * the built-in `agentmesh-ephemeral-db` MCP server so the agent can create/drop
+ * /list scoped logical databases via `/api/runner/ephemeral-dbs`.
+ */
+export const TurnEphemeralDbContextSchema = z.object({
+  enabled: z.boolean(),
+  projectId: z.string().min(1).nullable(),
+  /** Optional explicit API base URL; the runner can also derive it from the server WS URL. */
+  apiBaseUrl: z.string().min(1).nullable(),
+  /** Short-lived HMAC token scoped to { sessionId, projectId, turnId, exp }. */
+  turnToken: z.string().min(1).nullable(),
+});
+export type TurnEphemeralDbContext = z.infer<typeof TurnEphemeralDbContextSchema>;
+
+/**
  * Per-turn auto-trigger custom skill catalog. When `skills` is non-empty, the
  * runner stages a per-turn JSON snapshot and the built-in `agentmesh-skills`
  * MCP server, and injects a compact catalog into the turn prompt so the agent
@@ -1674,6 +1689,13 @@ export const ServerDispatchTurnMessageSchema = z.object({
   attachments: z.array(TurnAttachmentInputSchema).optional(),
   projectContext: TurnProjectContextSchema.nullable().optional(),
   memoryContext: TurnMemoryContextSchema.nullable().optional(),
+  ephemeralDbContext: TurnEphemeralDbContextSchema.nullable().optional(),
+  /**
+   * Auto-provisioned ephemeral test Postgres env vars (e.g. TEST_DATABASE_URL,
+   * TEST_POSTGRES_CONNECTION_STRING) injected into the harness child process.
+   * Treated as sensitive and never echoed to logs or UI.
+   */
+  ephemeralDbEnv: z.record(z.string(), z.string()).optional(),
   skillContext: TurnSkillContextSchema.nullable().optional(),
   /**
    * Resolved user-configured MCP servers for this turn (global + project

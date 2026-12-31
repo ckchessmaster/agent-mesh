@@ -99,6 +99,7 @@ describe('Postgres SQL migration runner', () => {
       '0039_dashboard_analytics.sql',
       '0040_runner_targeting.sql',
       '0041_mcp_approval_gates.sql',
+      '0042_ephemeral_test_dbs.sql',
     ]);
     expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "cost_tier"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "last_activity_at"'))).toBe(true);
@@ -290,6 +291,7 @@ describe('Postgres SQL migration runner', () => {
       '0039_dashboard_analytics.sql',
       '0040_runner_targeting.sql',
       '0041_mcp_approval_gates.sql',
+      '0042_ephemeral_test_dbs.sql',
     ]);
     expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "cost_tier"'))).toBe(true);
     expect(fake.executedSql.some((q) => q.includes('ADD COLUMN IF NOT EXISTS "last_activity_at"'))).toBe(true);

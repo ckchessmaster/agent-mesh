@@ -18,6 +18,8 @@ export const SCOPE_LABELS: Record<McpKeyScope, string> = {
   'sessions:write': 'Create & drive sessions',
   'mcp_servers:read': 'Read MCP server registry',
   'mcp_servers:write': 'Manage MCP server registry',
+  'ephemeral_db:read': 'Inspect ephemeral test Postgres DBs',
+  'ephemeral_db:write': 'Create, extend & drop ephemeral test Postgres DBs',
   'mcp:delegate': 'Delegate upstream MCP tools',
 };
 

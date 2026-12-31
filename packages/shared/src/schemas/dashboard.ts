@@ -254,6 +254,24 @@ export type DashboardReadyToShipSession = z.infer<
   typeof DashboardReadyToShipSessionSchema
 >;
 
+export const DashboardCompletedSessionSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  projectId: z.string().nullable(),
+  projectName: z.string().nullable(),
+  repoId: z.string().nullable(),
+  repoName: z.string().nullable(),
+  branchName: z.string().nullable(),
+  prNumber: z.number().int().nullable(),
+  prUrl: z.string().nullable(),
+  releaseTag: z.string().nullable(),
+  releaseUrl: z.string().nullable(),
+  updatedAt: z.string(),
+});
+export type DashboardCompletedSession = z.infer<
+  typeof DashboardCompletedSessionSchema
+>;
+
 export const DashboardRunnerSummarySchema = z.object({
   runnerId: z.string(),
   name: z.string(),
@@ -311,6 +329,8 @@ export const DashboardOverviewResponseSchema = z.object({
   activeSessions: z.array(DashboardActiveSessionSchema),
   readyToShip: z.array(DashboardReadyToShipSessionSchema).default([]),
   readyToShipTotal: z.number().int().nonnegative().optional(),
+  completedSessions: z.array(DashboardCompletedSessionSchema).default([]),
+  completedSessionsTotal: z.number().int().nonnegative().optional(),
   runnersAndProviders: z.object({
     runners: z.array(DashboardRunnerSummarySchema),
     providers: z.array(DashboardProviderSummarySchema),

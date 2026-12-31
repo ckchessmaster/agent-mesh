@@ -7,6 +7,7 @@ import {
   formatProviderModelOverride,
   getDefaultOpenRouterBaseUrl,
   isAutopilotMode,
+  isAllowedEphemeralDbEnvVar,
   isCustomEndpointBaseUrl,
   isOpenRouterProvider,
   parseRoutingOverride,
@@ -46,6 +47,7 @@ import {
   resolveStrataInstanceStatus,
 } from '../strata/strata-readiness.js';
 import type { MemoryStore } from '../memories/memory-store.js';
+import type { EphemeralDbService } from '../ephemeral-db/ephemeral-db-service.js';
 import type { WebPushService } from '../notifications/webpush.js';
 import type { ProjectDto, ProjectStore } from '../projects/project-store.js';
 import type { RepoDto, RepoStore } from '../repos/repo-service.js';
@@ -192,6 +194,8 @@ export interface SessionOrchestratorOptions {
   onTurnCancelled?: (sessionId: string) => Promise<void>;
   /** Persistent memory store used to build per-turn memory context (optional). */
   memoryStore?: MemoryStore;
+  /** Optional ephemeral test Postgres DB service for lazy auto-provision & sliding TTL refresh. */
+  ephemeralDbService?: EphemeralDbService;
   /** HMAC secret for signing scoped memory turn tokens handed to the runner MCP server. */
   memoryTurnTokenSecret?: string | Buffer;
   /** HMAC secret for scoped Strata inference proxy tokens (defaults to memoryTurnTokenSecret). */
@@ -584,6 +588,11 @@ export class SessionOrchestrator {
     this.getNow = deps.now ?? (() => new Date());
     this.teardownTimeoutMs = deps.teardownTimeoutMs ?? 30_000;
     this.providerConcurrency = deps.providerConcurrency ?? new ProviderConcurrencyLimiter();
+  }
+
+  /** Returns true if the session currently has an actively executing turn. */
+  isSessionTurnActive(sessionId: string): boolean {
+    return this.activeTurnIds.has(sessionId) || this.activeRuns.has(sessionId);
   }
 
   async createSession(input: CreateSessionInput): Promise<{
@@ -2850,6 +2859,92 @@ export class SessionOrchestrator {
           'turn_dispatch',
         );
 
+        // Slide any session-bound ephemeral DB lease TTL forward on active turn
+        if (this.deps.ephemeralDbService?.isConfigured()) {
+          void this.deps.ephemeralDbService.refreshSessionLeases(session.id).catch(() => undefined);
+        }
+
+        // Lazy auto-provision ephemeral test Postgres DB on non-plan turns when project opts in
+        let ephemeralDbEnv: Record<string, string> | undefined;
+        let ephemeralDbContext:
+          | {
+              enabled: boolean;
+              projectId: string | null;
+              apiBaseUrl: string | null;
+              turnToken: string | null;
+            }
+          | null = null;
+        if (this.deps.ephemeralDbService?.isConfigured()) {
+          const isNonPlanPhase =
+            session.phase === 'implement' ||
+            session.phase === 'ci_fix' ||
+            session.phase === 'qa' ||
+            session.phase === 'ship';
+          if (this.deps.memoryTurnTokenSecret) {
+            const dbTurnToken =
+              memoryContext?.turnToken ??
+              createMemoryTurnToken(
+                this.deps.memoryTurnTokenSecret,
+                {
+                  sessionId: session.id,
+                  projectId: session.projectId ?? null,
+                  turnId: work.turnId,
+                },
+                {
+                  nowMs: now.getTime(),
+                  ...(this.deps.memoryTurnTokenTtlMs !== undefined
+                    ? { ttlMs: this.deps.memoryTurnTokenTtlMs }
+                    : {}),
+                },
+              );
+            ephemeralDbContext = {
+              enabled: true,
+              projectId: session.projectId ?? null,
+              apiBaseUrl: memoryContext?.apiBaseUrl ?? null,
+              turnToken: dbTurnToken,
+            };
+          }
+          if (project?.ephemeralDbEnabled && session.repoId && isNonPlanPhase) {
+            try {
+              const provisioned = await this.deps.ephemeralDbService.ensureSessionDatabase({
+                sessionId: session.id,
+                projectId: project.id,
+                runnerId: runnerLease?.runnerId ?? session.lastRunnerId ?? null,
+              });
+              const requestedEnvVar = (project.ephemeralDbEnvVar || 'TEST_DATABASE_URL').trim();
+              let envVarName = requestedEnvVar;
+              if (!isAllowedEphemeralDbEnvVar(envVarName)) {
+                this.deps.logger?.warn?.(
+                  { sessionId: session.id, projectId: project.id, envVar: requestedEnvVar },
+                  'ephemeral_db_env_var_blocked',
+                );
+                envVarName = 'TEST_DATABASE_URL';
+              }
+              ephemeralDbEnv = {
+                [envVarName]: provisioned.databaseUrl,
+                ...(envVarName !== 'TEST_POSTGRES_CONNECTION_STRING'
+                  ? { TEST_POSTGRES_CONNECTION_STRING: provisioned.databaseUrl }
+                  : {}),
+              };
+            } catch (err) {
+              const detail = err instanceof Error ? err.message : String(err);
+              this.deps.logger?.warn?.(
+                { sessionId: session.id, projectId: project.id, error: detail },
+                'ephemeral_db_auto_provision_failed',
+              );
+              this.deps.eventBus.publish(sessionId, {
+                type: 'session_notice',
+                kind: 'info',
+                sessionId,
+                turnId: work.turnId,
+                timestamp: this.getNow().toISOString(),
+                summary: 'Ephemeral test Postgres DB unavailable',
+                detail,
+              });
+            }
+          }
+        }
+
         try {
           result = await this.deps.runnerDispatcher.dispatchTurn(
             {
@@ -2907,6 +3002,8 @@ export class SessionOrchestrator {
                 : {}),
               projectContext,
               memoryContext,
+              ...(ephemeralDbContext ? { ephemeralDbContext } : {}),
+              ...(ephemeralDbEnv ? { ephemeralDbEnv } : {}),
               skillContext,
               ...(mcpServers.length > 0 ? { mcpServers } : {}),
               homelabContextEnabled: session.homelabContextEnabled,

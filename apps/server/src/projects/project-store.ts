@@ -36,6 +36,8 @@ export interface ProjectDto {
   preferredRunner: string | null;
   useWorktrees: boolean;
   securityScanEnabled: boolean;
+  ephemeralDbEnabled: boolean;
+  ephemeralDbEnvVar: string;
   pinned: boolean;
   archivedAt: string | null;
   createdAt: string;
@@ -100,6 +102,8 @@ export interface CreateProjectInput {
   preferredRunner?: string | null;
   useWorktrees?: boolean;
   securityScanEnabled?: boolean;
+  ephemeralDbEnabled?: boolean;
+  ephemeralDbEnvVar?: string;
   repoIds?: string[];
 }
 
@@ -117,6 +121,8 @@ export interface UpdateProjectInput {
   preferredRunner?: string | null;
   useWorktrees?: boolean;
   securityScanEnabled?: boolean;
+  ephemeralDbEnabled?: boolean;
+  ephemeralDbEnvVar?: string;
   pinned?: boolean;
   archivedAt?: string | null;
 }
@@ -225,6 +231,8 @@ function projectRowToDto(row: ProjectRow): ProjectDto {
     preferredRunner: normalizeRunnerTarget(row.preferredRunner),
     useWorktrees: row.useWorktrees ?? true,
     securityScanEnabled: row.securityScanEnabled ?? false,
+    ephemeralDbEnabled: row.ephemeralDbEnabled ?? false,
+    ephemeralDbEnvVar: row.ephemeralDbEnvVar ?? 'TEST_DATABASE_URL',
     pinned: row.pinned,
     archivedAt: row.archivedAt ? row.archivedAt.toISOString() : null,
     createdAt: row.createdAt.toISOString(),
@@ -367,6 +375,8 @@ export class DrizzleProjectStore implements ProjectStore {
           preferredRunner: normalizeRunnerTarget(input.preferredRunner),
           useWorktrees: input.useWorktrees ?? true,
           securityScanEnabled: input.securityScanEnabled ?? false,
+          ephemeralDbEnabled: input.ephemeralDbEnabled ?? false,
+          ephemeralDbEnvVar: input.ephemeralDbEnvVar ?? 'TEST_DATABASE_URL',
           pinned: false,
           archivedAt: null,
           createdAt: now,
@@ -418,6 +428,12 @@ export class DrizzleProjectStore implements ProjectStore {
     if (input.useWorktrees !== undefined) patch.useWorktrees = input.useWorktrees;
     if (input.securityScanEnabled !== undefined) {
       patch.securityScanEnabled = input.securityScanEnabled;
+    }
+    if (input.ephemeralDbEnabled !== undefined) {
+      patch.ephemeralDbEnabled = input.ephemeralDbEnabled;
+    }
+    if (input.ephemeralDbEnvVar !== undefined) {
+      patch.ephemeralDbEnvVar = input.ephemeralDbEnvVar;
     }
     if (input.pinned !== undefined) patch.pinned = input.pinned;
     if (input.archivedAt !== undefined) {
@@ -770,6 +786,8 @@ export class InMemoryProjectStore implements ProjectStore {
       preferredRunner: normalizeRunnerTarget(input.preferredRunner),
       useWorktrees: input.useWorktrees ?? true,
       securityScanEnabled: input.securityScanEnabled ?? false,
+      ephemeralDbEnabled: input.ephemeralDbEnabled ?? false,
+      ephemeralDbEnvVar: input.ephemeralDbEnvVar ?? 'TEST_DATABASE_URL',
       pinned: false,
       archivedAt: null,
       createdAt: now,
@@ -836,6 +854,14 @@ export class InMemoryProjectStore implements ProjectStore {
         input.securityScanEnabled !== undefined
           ? input.securityScanEnabled
           : existing.securityScanEnabled,
+      ephemeralDbEnabled:
+        input.ephemeralDbEnabled !== undefined
+          ? input.ephemeralDbEnabled
+          : existing.ephemeralDbEnabled,
+      ephemeralDbEnvVar:
+        input.ephemeralDbEnvVar !== undefined
+          ? input.ephemeralDbEnvVar
+          : existing.ephemeralDbEnvVar,
       pinned: input.pinned !== undefined ? input.pinned : existing.pinned,
       archivedAt: input.archivedAt !== undefined ? input.archivedAt : existing.archivedAt,
       updatedAt: new Date().toISOString(),

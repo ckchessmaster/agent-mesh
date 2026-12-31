@@ -26,6 +26,7 @@ import type {
 import { formatDurationMs, formatRelativeTime } from '../../utils/format';
 import { formatShippingBreakdown } from '../../utils/ship';
 import { ActiveSessionsSection, phaseBadgeLabel } from './ActiveSessionsSection';
+import { CompletedSessionsSection } from './CompletedSessionsSection';
 import { ReadyToShipSection } from './ReadyToShipSection';
 
 export interface DashboardOverviewTabProps {
@@ -553,6 +554,15 @@ export function DashboardOverviewTab({
             busyArchiveId={busyArchiveId}
             onOpenSession={onOpenSession}
             onOpenShipSession={onOpenShipSession}
+            onArchiveSession={(sessionId) => void handleArchiveSession(sessionId)}
+          />
+
+          {/* Completed: merged or released sessions ready to review and archive */}
+          <CompletedSessionsSection
+            sessions={data?.completedSessions ?? []}
+            total={data?.completedSessionsTotal ?? data?.completedSessions?.length ?? 0}
+            busyArchiveId={busyArchiveId}
+            onOpenSession={onOpenSession}
             onArchiveSession={(sessionId) => void handleArchiveSession(sessionId)}
           />
         </div>

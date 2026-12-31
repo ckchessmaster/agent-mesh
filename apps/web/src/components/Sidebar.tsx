@@ -74,6 +74,8 @@ function statusDotClass(status: SessionDto['status']): string {
       return 'bg-sky-400';
     case 'waiting_user':
       return 'bg-amber-400';
+    case 'completed':
+      return 'bg-teal-500';
     case 'error':
       return 'bg-rose-500';
     default:

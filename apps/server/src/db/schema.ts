@@ -236,6 +236,8 @@ export const projects = pgTable('projects', {
   preferredRunner: text('preferred_runner'),
   useWorktrees: boolean('use_worktrees').notNull().default(true),
   securityScanEnabled: boolean('security_scan_enabled').notNull().default(false),
+  ephemeralDbEnabled: boolean('ephemeral_db_enabled').notNull().default(false),
+  ephemeralDbEnvVar: text('ephemeral_db_env_var').notNull().default('TEST_DATABASE_URL'),
   pinned: boolean('pinned').notNull().default(false),
   archivedAt: timestamp('archived_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
@@ -1008,6 +1010,35 @@ export const securityFindings = pgTable(
   ],
 );
 
+export type EphemeralDbEndpointType = 'in_cluster' | 'lan';
+export type EphemeralDbLeaseStatus = 'active' | 'dropping' | 'dropped' | 'drop_failed';
+
+export const ephemeralDbLeases = pgTable(
+  'ephemeral_db_leases',
+  {
+    id: text('id').primaryKey(),
+    dbName: text('db_name').notNull().unique(),
+    roleName: text('role_name').notNull().unique(),
+    sessionId: text('session_id').references(() => sessions.id, { onDelete: 'set null' }),
+    projectId: text('project_id').references(() => projects.id, { onDelete: 'set null' }),
+    runnerId: text('runner_id'),
+    endpointType: text('endpoint_type').$type<EphemeralDbEndpointType>().notNull(),
+    templateName: text('template_name'),
+    status: text('status').$type<EphemeralDbLeaseStatus>().notNull(),
+    lastError: text('last_error'),
+    dropAttempts: integer('drop_attempts').notNull().default(0),
+    lastUsedAt: timestamp('last_used_at', { withTimezone: true }).notNull().defaultNow(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    droppedAt: timestamp('dropped_at', { withTimezone: true }),
+  },
+  (table) => [
+    index('idx_ephemeral_db_leases_status_expires').on(table.status, table.expiresAt),
+    index('idx_ephemeral_db_leases_session_id').on(table.sessionId),
+    index('idx_ephemeral_db_leases_project_status').on(table.projectId, table.status),
+  ],
+);
+
 export const schema = {
   githubPats,
   apiKeys,
@@ -1044,6 +1075,7 @@ export const schema = {
   benchmarkCells,
   securityScans,
   securityFindings,
+  ephemeralDbLeases,
 };
 
 export type GitHubPatRow = typeof githubPats.$inferSelect;

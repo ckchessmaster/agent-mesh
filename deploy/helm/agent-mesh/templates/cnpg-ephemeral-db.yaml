@@ -1,0 +1,69 @@
+{{- if .Values.ephemeralDb.enabled }}
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: {{ .Values.ephemeralDb.clusterName | default (printf "%s-ephemeral-pg" (include "agent-mesh.fullname" .)) }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agent-mesh.labels" . | nindent 4 }}
+    app.kubernetes.io/component: ephemeral-db
+spec:
+  instances: {{ .Values.ephemeralDb.instances | default 1 }}
+  imageName: {{ .Values.ephemeralDb.imageName | quote }}
+  bootstrap:
+    initdb:
+      database: {{ .Values.ephemeralDb.bootstrapDatabase | default "ephemeral_admin" }}
+      owner: {{ .Values.ephemeralDb.bootstrapOwner | default "agentmesh_provisioner" }}
+      {{- if .Values.ephemeralDb.secretName }}
+      secret:
+        name: {{ .Values.ephemeralDb.secretName }}
+      {{- end }}
+      postInitApplicationSQL:
+        - "ALTER ROLE {{ .Values.ephemeralDb.bootstrapOwner | default "agentmesh_provisioner" }} WITH CREATEDB CREATEROLE"
+        - "GRANT pg_signal_backend TO {{ .Values.ephemeralDb.bootstrapOwner | default "agentmesh_provisioner" }}"
+  storage:
+    size: {{ .Values.ephemeralDb.storage.size | quote }}
+    {{- if .Values.ephemeralDb.storage.storageClassName }}
+    storageClass: {{ .Values.ephemeralDb.storage.storageClassName | quote }}
+    {{- end }}
+  resources:
+    {{- toYaml .Values.ephemeralDb.resources | nindent 4 }}
+  postgresql:
+    parameters:
+      max_connections: {{ .Values.ephemeralDb.maxConnections | default "150" | quote }}
+      # Ensure the non-superuser provisioner role automatically receives SET/INHERIT
+      # membership on roles it creates under PostgreSQL 16/17.
+      createrole_self_grant: "set, inherit"
+{{- if .Values.ephemeralDb.lan.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Values.ephemeralDb.clusterName | default (printf "%s-ephemeral-pg" (include "agent-mesh.fullname" .)) }}-lan
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agent-mesh.labels" . | nindent 4 }}
+    app.kubernetes.io/component: ephemeral-db
+  {{- with .Values.ephemeralDb.lan.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.ephemeralDb.lan.serviceType | default "LoadBalancer" }}
+  {{- if and (eq (.Values.ephemeralDb.lan.serviceType | default "LoadBalancer") "LoadBalancer") .Values.ephemeralDb.lan.loadBalancerIP }}
+  loadBalancerIP: {{ .Values.ephemeralDb.lan.loadBalancerIP | quote }}
+  {{- end }}
+  {{- with .Values.ephemeralDb.lan.loadBalancerSourceRanges }}
+  loadBalancerSourceRanges:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  selector:
+    cnpg.io/cluster: {{ .Values.ephemeralDb.clusterName | default (printf "%s-ephemeral-pg" (include "agent-mesh.fullname" .)) }}
+    cnpg.io/instanceRole: primary
+  ports:
+    - name: postgres
+      port: {{ .Values.ephemeralDb.lan.port | default 5432 }}
+      targetPort: 5432
+      protocol: TCP
+{{- end }}
+{{- end }}

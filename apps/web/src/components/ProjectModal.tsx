@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Check, FolderPlus, Loader2, X } from 'lucide-react';
+import { isAllowedEphemeralDbEnvVar } from '@agentmesh/shared';
 import { apiClient } from '../api/client';
 import type { ProjectDto, RepoDto, RunnerDto, RunnerTokenDto } from '../api/types';
 import { PROJECT_COLORS, PROJECT_ICONS, ProjectIcon } from './ProjectIcon';
@@ -30,6 +31,8 @@ export function ProjectModal({
   const [requiredLabels, setRequiredLabels] = useState<string[]>([]);
   const [preferredRunner, setPreferredRunner] = useState<string | null>(null);
   const [useWorktrees, setUseWorktrees] = useState(true);
+  const [ephemeralDbEnabled, setEphemeralDbEnabled] = useState(false);
+  const [ephemeralDbEnvVar, setEphemeralDbEnvVar] = useState('TEST_DATABASE_URL');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -45,6 +48,13 @@ export function ProjectModal({
       setError('Project name is required.');
       return;
     }
+    const trimmedEnvVar = ephemeralDbEnvVar.trim() || 'TEST_DATABASE_URL';
+    if (ephemeralDbEnabled && !isAllowedEphemeralDbEnvVar(trimmedEnvVar)) {
+      setError(
+        'Env variable name must be uppercase letters, digits, or underscores and cannot be DATABASE_URL or a sensitive/runtime variable (e.g. PATH, LD_PRELOAD, NODE_OPTIONS, RUNNER_*, AGENTMESH_*).',
+      );
+      return;
+    }
     setSaving(true);
     setError(null);
     try {
@@ -56,6 +66,8 @@ export function ProjectModal({
         requiredLabels,
         preferredRunner,
         useWorktrees,
+        ephemeralDbEnabled,
+        ...(ephemeralDbEnabled ? { ephemeralDbEnvVar: trimmedEnvVar } : {}),
         repoIds: selectedRepoIds,
       });
       onCreated(created);
@@ -207,6 +219,39 @@ export function ProjectModal({
             runners={runners}
             runnerTokens={runnerTokens}
           />
+
+          <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3">
+            <label className="flex items-start gap-2.5 text-xs">
+              <input
+                type="checkbox"
+                checked={ephemeralDbEnabled}
+                onChange={(e) => setEphemeralDbEnabled(e.target.checked)}
+                className="mt-0.5 h-4 w-4 rounded border-[var(--border-subtle)]"
+              />
+              <span>
+                <span className="block font-medium text-[var(--text-primary)]">
+                  Enable Ephemeral Test Postgres DB
+                </span>
+                <span className="block text-[11px] text-[var(--text-muted)]">
+                  Auto-provision an isolated non-prod Postgres database on non-plan turns and inject its connection string.
+                </span>
+              </span>
+            </label>
+            {ephemeralDbEnabled && (
+              <label className="block pl-6 text-[11px]">
+                <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                  Env Variable Name
+                </span>
+                <input
+                  type="text"
+                  value={ephemeralDbEnvVar}
+                  onChange={(e) => setEphemeralDbEnvVar(e.target.value)}
+                  placeholder="TEST_DATABASE_URL"
+                  className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] focus:border-indigo-500 focus:outline-none"
+                />
+              </label>
+            )}
+          </div>
 
           <div className="flex justify-end gap-2 pt-2">
             <button

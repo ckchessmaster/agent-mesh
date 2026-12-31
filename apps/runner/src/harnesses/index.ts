@@ -5,6 +5,7 @@ import path from 'node:path';
 import {
   buildPlanModePrompt,
   extractAgentMeshArtifactsFromText,
+  isAllowedEphemeralDbEnvVar,
   isAutopilotMode,
   isCustomEndpointBaseUrl,
   type HarnessType,
@@ -49,6 +50,7 @@ import {
   buildComputerUseSystemPrompt,
   buildMemorySystemPrompt,
   memoryApiBaseUrlFromServerUrl,
+  resolveEphemeralDbMcpCommand,
   resolveMemoryMcpCommand,
   stageMcpConfigForTurn,
   type McpServerSpec,
@@ -756,6 +758,26 @@ export class HarnessTurnExecutor implements TurnExecutor {
       };
     }
 
+    const ephemeralDbContext = req.ephemeralDbContext ?? null;
+    const ephemeralDbEnabled = Boolean(ephemeralDbContext?.enabled && ephemeralDbContext.turnToken);
+    const ephemeralDbApiBaseUrl = ephemeralDbEnabled
+      ? ephemeralDbContext?.apiBaseUrl?.trim() || memoryApiBaseUrlFromServerUrl(this.serverWsUrl) || null
+      : null;
+
+    let ephemeralDbServerSpec: McpServerSpec | null = null;
+    if (ephemeralDbEnabled && ephemeralDbApiBaseUrl && ephemeralDbContext?.turnToken) {
+      const baseSpec = resolveEphemeralDbMcpCommand();
+      ephemeralDbServerSpec = {
+        ...baseSpec,
+        env: {
+          ...(baseSpec.env ?? {}),
+          AGENTMESH_EPHEMERAL_DB_API_URL: ephemeralDbApiBaseUrl,
+          AGENTMESH_EPHEMERAL_DB_TURN_TOKEN: ephemeralDbContext.turnToken,
+          AGENTMESH_EPHEMERAL_DB_RUNNER_ID: this.baseEnv.RUNNER_ID ?? '',
+        },
+      };
+    }
+
     const skillCatalog = req.skillContext?.skills ?? [];
     const hasAutoTriggerSkills = skillCatalog.length > 0;
 
@@ -800,7 +822,11 @@ export class HarnessTurnExecutor implements TurnExecutor {
           ? { apiBaseUrl: approvalGateApiBaseUrl, turnToken: '' }
           : null;
     const mcpConfig: StagedMcpConfig | undefined =
-      computerUseEnabled || memoryServerSpec || hasAutoTriggerSkills || hasCustomMcpServers
+      computerUseEnabled ||
+      memoryServerSpec ||
+      ephemeralDbServerSpec ||
+      hasAutoTriggerSkills ||
+      hasCustomMcpServers
         ? await stageMcpConfigForTurn({
             computerUse: computerUseEnabled,
             harness: req.harness,
@@ -814,6 +840,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
             playwrightServerUrl,
             allowVisionFallback: this.allowVisionFallback,
             memoryServer: memoryServerSpec,
+            ephemeralDbServer: ephemeralDbServerSpec,
             skillCatalog: hasAutoTriggerSkills ? skillCatalog : null,
             customServers: customMcpServers,
             approvalGateContext,
@@ -851,7 +878,19 @@ export class HarnessTurnExecutor implements TurnExecutor {
           prometheusUrl: this.baseEnv.HOMELAB_PROMETHEUS_URL ?? this.baseEnv.PROMETHEUS_URL,
         })
       : '';
-    const promptPrefixNotes = [computerUseNote, memoryNote, skillsNote, homelabNote]
+    const ephemeralDbEnvKeys = req.ephemeralDbEnv ? Object.keys(req.ephemeralDbEnv) : [];
+    const ephemeralDbNote =
+      ephemeralDbEnvKeys.length > 0
+        ? `[Ephemeral Test Postgres DB Available]\nAn isolated non-prod PostgreSQL database has been auto-provisioned for this session and injected via environment variable(s): ${ephemeralDbEnvKeys.join(', ')}. Use it for integration tests (do not print connection credentials).`
+        : '';
+
+    const promptPrefixNotes = [
+      computerUseNote,
+      memoryNote,
+      skillsNote,
+      homelabNote,
+      ephemeralDbNote,
+    ]
       .filter(Boolean)
       .join('\n\n');
     const promptWithContextNotes = promptPrefixNotes
@@ -887,6 +926,13 @@ export class HarnessTurnExecutor implements TurnExecutor {
     // Explicit `request.env.NODE_ENV` is still honored by each adapter.
     const adapterBaseEnv: NodeJS.ProcessEnv = { ...this.baseEnv };
     delete adapterBaseEnv.NODE_ENV;
+    if (req.ephemeralDbEnv) {
+      for (const [k, v] of Object.entries(req.ephemeralDbEnv)) {
+        if (k && typeof v === 'string' && isAllowedEphemeralDbEnvVar(k)) {
+          adapterBaseEnv[k] = v;
+        }
+      }
+    }
 
     let rawInvocation: HarnessInvocation;
     let invocation: HarnessInvocation;
