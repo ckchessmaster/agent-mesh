@@ -1166,6 +1166,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     providerStore,
     shipStore,
     securityStore,
+    dashboardService,
     runnerDispatcher: resolvedRunnerDispatcher,
     publicAppUrl: config.publicAppUrl,
     security: {

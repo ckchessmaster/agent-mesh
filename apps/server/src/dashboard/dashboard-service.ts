@@ -48,11 +48,35 @@ export interface DashboardServiceDeps {
   stalledThresholdMs?: number;
 }
 
+/** Optional overrides for {@link DashboardService.getOverview} list sizes. */
+export interface DashboardOverviewOptions {
+  /** Max `security_finding` rows in the attention queue (default 25). */
+  maxAttentionFindings?: number;
+  /** Max recent merged ships returned (default 10). */
+  maxRecentShips?: number;
+}
+
+/** Runner-attribution quality metadata for an analytics window (read-only). */
+export interface RunnerAttributionCoverage {
+  totalTurns: number;
+  attributedTurns: number;
+  nullRunnerTurns: number;
+  /** 0..100 rounded to 1 decimal place, or null when totalTurns === 0. */
+  coveragePct: number | null;
+}
+
+/** Analytics payload plus runner-attribution coverage, computed in one pass. */
+export interface DashboardAnalyticsSnapshot {
+  analytics: DashboardAnalyticsResponse;
+  runnerAttributionCoverage: RunnerAttributionCoverage;
+}
+
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const MAX_ATTENTION_SECURITY_FINDINGS = 25;
 const MAX_READY_TO_SHIP_SESSIONS = 10;
 
 function rangeToDays(range: AnalyticsRange): number {
+  if (range === '14d') return 14;
   if (range === '30d') return 30;
   if (range === '90d') return 90;
   return 7;
@@ -441,10 +465,16 @@ export class DashboardService {
     this.stalledThresholdMs = deps.stalledThresholdMs ?? DASHBOARD_STALLED_THRESHOLD_MS;
   }
 
-  async getOverview(nowOverride?: Date): Promise<DashboardOverviewResponse> {
+  async getOverview(
+    nowOverride?: Date,
+    options?: DashboardOverviewOptions,
+  ): Promise<DashboardOverviewResponse> {
     const now = nowOverride ?? this.getNow();
     const nowMs = now.getTime();
     const sevenDaysAgo = new Date(nowMs - 7 * MS_PER_DAY);
+    const maxAttentionFindings =
+      options?.maxAttentionFindings ?? MAX_ATTENTION_SECURITY_FINDINGS;
+    const maxRecentShips = options?.maxRecentShips ?? 10;
 
     const [projects, allSessions, providers, recentUsage] = await Promise.all([
       this.deps.projectStore.list(),
@@ -756,7 +786,7 @@ export class DashboardService {
       return b.lastSeenAt.localeCompare(a.lastSeenAt);
     });
 
-    const cappedFindings = attentionFindings.slice(0, MAX_ATTENTION_SECURITY_FINDINGS);
+    const cappedFindings = attentionFindings.slice(0, maxAttentionFindings);
     const attentionQueueTotal =
       waitingItems.length + failedAndStalledItems.length + attentionFindings.length;
     const attentionQueue: AttentionQueueItem[] = [
@@ -825,7 +855,7 @@ export class DashboardService {
     const recentShips: DashboardRecentShip[] = allShipRuns
       .filter((r) => r.mergedAt !== null)
       .sort((a, b) => (b.mergedAt ?? '').localeCompare(a.mergedAt ?? ''))
-      .slice(0, 10)
+      .slice(0, maxRecentShips)
       .map((r) => {
         const session = sessionById.get(r.sessionId);
         const project = session?.projectId ? projectMap.get(session.projectId) : null;
@@ -885,6 +915,18 @@ export class DashboardService {
     params: { range: AnalyticsRange; projectId?: string },
     nowOverride?: Date,
   ): Promise<DashboardAnalyticsResponse> {
+    return (await this.getAnalyticsSnapshot(params, nowOverride)).analytics;
+  }
+
+  /**
+   * Like {@link getAnalytics}, but also returns runner-attribution coverage
+   * computed over the exact same non-cancelled, in-window turn slice — so MCP
+   * callers get data-quality metadata with zero duplicate queries.
+   */
+  async getAnalyticsSnapshot(
+    params: { range: AnalyticsRange; projectId?: string },
+    nowOverride?: Date,
+  ): Promise<DashboardAnalyticsSnapshot> {
     const now = nowOverride ?? this.getNow();
     const nowMs = now.getTime();
     const days = rangeToDays(params.range);
@@ -1344,7 +1386,7 @@ export class DashboardService {
         return b.shipQuality.attributedPrs - a.shipQuality.attributedPrs;
       });
 
-    return {
+    const analytics: DashboardAnalyticsResponse = {
       range: params.range,
       projectId: params.projectId ?? null,
       since: since.toISOString(),
@@ -1399,5 +1441,23 @@ export class DashboardService {
       modelMatrix,
       generatedAt: now.toISOString(),
     };
+
+    // Runner-attribution coverage over the same non-cancelled, in-window turn
+    // slice the analytics KPIs use (`currentEntries`) — no extra query.
+    let attributedTurns = 0;
+    for (const u of currentEntries) {
+      if (u.runnerId && u.runnerId.trim().length > 0) {
+        attributedTurns += 1;
+      }
+    }
+    const totalTurns = currentEntries.length;
+    const runnerAttributionCoverage: RunnerAttributionCoverage = {
+      totalTurns,
+      attributedTurns,
+      nullRunnerTurns: totalTurns - attributedTurns,
+      coveragePct: totalTurns > 0 ? round1((attributedTurns / totalTurns) * 100) : null,
+    };
+
+    return { analytics, runnerAttributionCoverage };
   }
 }

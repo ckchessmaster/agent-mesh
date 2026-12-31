@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   appendActivityThought,
+  AnalyticsRangeSchema,
   ArtifactKindSchema,
   AuthVaultBundleMetadataSchema,
   AuthVaultBundlePayloadSchema,
@@ -168,6 +169,14 @@ describe('shared Zod contracts', () => {
     });
     expect(session.mode).toBe('interactive');
     expect(session.phase).toBe('chat');
+  });
+
+  it('accepts the 14d analytics range alongside 7d/30d/90d and rejects unknown ranges', () => {
+    expect(AnalyticsRangeSchema.parse('14d')).toBe('14d');
+    expect(AnalyticsRangeSchema.parse('7d')).toBe('7d');
+    expect(AnalyticsRangeSchema.parse('30d')).toBe('30d');
+    expect(AnalyticsRangeSchema.parse('90d')).toBe('90d');
+    expect(AnalyticsRangeSchema.safeParse('365d').success).toBe(false);
   });
 
   it('parses discriminated RunnerTurnEvent and WebSocket RPC messages', () => {
