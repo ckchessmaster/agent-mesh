@@ -355,7 +355,9 @@ function makeAnalyticsResponse(
       localOffloadPct: 40,
       localOffloadDeltaPts: 5,
       firstPassCiRate: 80,
+      avgCiPasses: 1.2,
       firstPassReviewRate: 50,
+      avgReviewPasses: 1.5,
       fallbackCount: 1,
       fallbackBreakdown: {
         timeout: 1,
@@ -470,7 +472,9 @@ function makeAnalyticsResponse(
       firstPassReviewPassed: 2,
       firstPassReviewTotal: 4,
       avgCiFixAttempts: 0.4,
+      avgCiPasses: 1.4,
       avgReviewFixAttempts: 0.3,
+      avgReviewPasses: 1.3,
       mergeRate: 75,
       statusBreakdown: [{ status: 'completed', count: 7 }],
     },
@@ -481,11 +485,28 @@ function makeAnalyticsResponse(
         label: 'Qwen 32B',
         costTier: 'local',
         totalTurns: 3,
+        successTurns: 2,
+        successRate: 66.7,
         phases: {
           grill_plan: emptyPhase,
           implement: { turns: 2, successRate: 50, successTurns: 1 },
           review: { turns: 1, successRate: 100, successTurns: 1 },
           ci_fix: emptyPhase,
+        },
+        shipQuality: {
+          attributedPrs: 5,
+          mergedPrs: 3,
+          mixedPrs: 1,
+          ciEvaluated: 4,
+          firstPassCiPassed: 3,
+          firstPassCiRate: 75,
+          avgCiPasses: 1.25,
+          avgCiFixAttempts: 0.25,
+          reviewEvaluated: 4,
+          firstPassReviewPassed: 2,
+          firstPassReviewRate: 50,
+          avgReviewPasses: 1.5,
+          avgReviewFixAttempts: 0.5,
         },
         fallbackOutPct: 33.3,
         failoverOutTurns: 1,
@@ -506,12 +527,14 @@ function renderAnalyticsContent(
 }
 
 describe('DashboardAnalyticsContent SSR', () => {
-  it('renders both first-pass KPI cards with sample-size tooltips', () => {
+  it('renders both first-pass KPI cards with sample-size tooltips and avg-passes subtext', () => {
     const html = renderAnalyticsContent(makeAnalyticsResponse());
     expect(html).toContain('First-Pass CI Rate');
     expect(html).toContain('First-Pass Review Rate');
     expect(html).toContain('>80%<');
     expect(html).toContain('>50%<');
+    expect(html).toContain('avg 1.20 passes');
+    expect(html).toContain('avg 1.50 passes');
     expect(html).toContain(
       'title="4 of 5 evaluated PRs passed CI with 0 automated CI fix attempts"',
     );
@@ -521,7 +544,7 @@ describe('DashboardAnalyticsContent SSR', () => {
     expect(html).toContain('title="% of non-cancelled turns served by local providers"');
   });
 
-  it('renders ship quality first-pass cards and merge rate tooltips with exact counts', () => {
+  it('renders ship quality first-pass cards, avg-passes cards, and merge rate tooltips', () => {
     const html = renderAnalyticsContent(makeAnalyticsResponse());
     expect(html).toContain('Ship Quality &amp; Autonomy');
     expect(html).toContain('First-Pass CI');
@@ -530,30 +553,109 @@ describe('DashboardAnalyticsContent SSR', () => {
     expect(html).toContain(
       'title="2 of 4 reviewed PRs (approve/comment with 0 fix attempts)"',
     );
+    expect(html).toContain('Avg CI Passes / PR');
+    expect(html).toContain('>1.40<');
     expect(html).toContain(
-      'title="3 merged / (3 merged + 1 failed + 0 stalled)"',
+      'title="0.4 avg fix attempts across 5 CI-evaluated PRs (1.0 = passed first try)"',
     );
+    expect(html).toContain('Avg Review Passes / PR');
+    expect(html).toContain('>1.30<');
+    expect(html).toContain(
+      'title="0.3 avg review fixes across 4 reviewed PRs (1.0 = cleared first try)"',
+    );
+    expect(html).toContain('title="3 merged / (3 merged + 1 failed + 0 stalled)"');
     expect(
       html).toContain(
-        'Ship runs created in this range. First-Pass CI and First-Pass Review count evaluated runs only (skipped/unreviewed runs excluded).',
+        'Ship runs created in this range. First-Pass CI and First-Pass Review count evaluated runs only (skipped/unreviewed runs excluded). Avg Passes = 1 + fix attempts; manual ship retries reset fix attempt counters.',
       );
   });
 
-  it('clarifies model capability matrix percentages with subtitles and cell tooltips', () => {
+  it('reshapes the model capability matrix around attributed ship quality and reliability', () => {
     const html = renderAnalyticsContent(makeAnalyticsResponse());
-    expect(html).toContain('Turn completion rate by phase');
-    expect(html).toContain('not PR review or code quality');
-    expect(html).toContain('Turn completion by phase');
+    // New subtitle frames PR attribution + pass semantics
     expect(html).toContain(
-      'title="Turn completion % during Implement (finished cleanly / total turns)"',
+      'Code quality attributed to the primary implement model of each PR (by tokens; fallback to latest non-review turn), plus overall turn reliability and speed. 1.0 avg passes = clean first try; manual ship retries reset fix counters.',
     );
+    // Desktop headers
+    expect(html).toContain('>PRs<');
+    expect(html).toContain('>1st-Pass CI<');
+    expect(html).toContain('>Avg CI Passes<');
+    expect(html).toContain('>1st-Pass Review<');
+    expect(html).toContain('>Avg Rev Passes<');
+    expect(html).toContain('>Reliability<');
+    expect(html).toContain('>Fallback Out<');
+    expect(html).toContain('>Median Turn<');
+    // Phase columns are gone
+    expect(html).not.toContain('>Grill/Plan<');
+    expect(html).not.toContain('Turn completion by phase');
+    // Mobile card grid label
+    expect(html).toContain('Ship quality &amp; reliability');
+    // Cell values + tooltips
+    expect(html).toContain('>75%<');
+    expect(html).toContain('>1.25<');
+    expect(html).toContain('>66.7%<');
+    expect(html).toContain('title="3 merged · 5 attributed · 1 mixed-model"');
+    expect(html).toContain('title="3 of 4 CI-evaluated PRs passed on first try"');
     expect(html).toContain(
-      'title="Turn completion % during Grill/Plan (finished cleanly / total turns)"',
+      'title="0.25 avg CI fixes across 4 evaluated PRs (failed/stalled counted at attempts reached)"',
     );
-    expect(html).toContain('1 of 2 turns completed cleanly');
-    expect(html).toContain('1 of 1 turns completed cleanly');
-    expect(html).toContain('failed over to another provider');
+    expect(html).toContain('title="2 of 4 reviewed PRs cleared on first try"');
+    expect(html).toContain('title="0.5 avg review fixes across 4 reviewed PRs"');
+    expect(html).toContain('title="2 of 3 non-cancelled turns completed cleanly"');
     expect(html).toContain('1 of 3 turns failed over to another provider');
+  });
+
+  it('renders em-dashes for matrix rows without attributed PRs or in-range turns', () => {
+    const emptyShipQuality = {
+      attributedPrs: 0,
+      mergedPrs: 0,
+      mixedPrs: 0,
+      ciEvaluated: 0,
+      firstPassCiPassed: 0,
+      firstPassCiRate: null,
+      avgCiPasses: null,
+      avgCiFixAttempts: null,
+      reviewEvaluated: 0,
+      firstPassReviewPassed: 0,
+      firstPassReviewRate: null,
+      avgReviewPasses: null,
+      avgReviewFixAttempts: null,
+    };
+    const base = makeAnalyticsResponse().modelMatrix[0]!;
+    const data = makeAnalyticsResponse({
+      modelMatrix: [
+        // Turns but no attributed PRs → PR quality columns render em-dashes
+        { ...base, shipQuality: emptyShipQuality },
+        // Ship-only model (implement turn predates the window) → reliability
+        // columns render em-dashes while PR quality still shows
+        {
+          ...base,
+          providerId: 'prov-2',
+          modelId: 'ship-only',
+          label: 'Ship Only Model',
+          totalTurns: 0,
+          successTurns: 0,
+          successRate: null,
+          fallbackOutPct: null,
+          medianTurnMs: null,
+          shipQuality: {
+            ...emptyShipQuality,
+            attributedPrs: 1,
+            ciEvaluated: 1,
+            firstPassCiPassed: 1,
+            firstPassCiRate: 100,
+            avgCiPasses: 1,
+          },
+        },
+      ],
+    });
+    const html = renderAnalyticsContent(data);
+    expect(html).toContain('Ship Only Model');
+    expect(html).toContain('>—<');
+    expect(html).toContain('>1.00<');
+    expect(html).not.toContain('NaN%');
+    // Rows without evaluated PRs suppress the sample-size tooltips
+    expect(html).not.toContain('title="0 of 0 CI-evaluated PRs passed on first try"');
   });
 
   it('shows em-dash and no-data tooltips when no reviews or CI runs are evaluated', () => {

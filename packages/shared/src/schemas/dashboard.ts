@@ -399,7 +399,9 @@ export const DashboardShipQualitySchema = z.object({
   firstPassReviewPassed: z.number().int().nonnegative(),
   firstPassReviewTotal: z.number().int().nonnegative(),
   avgCiFixAttempts: z.number().nullable(),
+  avgCiPasses: z.number().nullable(),
   avgReviewFixAttempts: z.number().nullable(),
+  avgReviewPasses: z.number().nullable(),
   mergeRate: z.number().nullable(),
   statusBreakdown: z.array(
     z.object({
@@ -409,6 +411,28 @@ export const DashboardShipQualitySchema = z.object({
   ),
 });
 export type DashboardShipQuality = z.infer<typeof DashboardShipQualitySchema>;
+
+/**
+ * Ship quality scoped to the PRs attributed to a single model. Averages divide
+ * only by evaluated runs (skipped / unreviewed / still-pending runs excluded);
+ * "passes" counts `1 + fixAttempts` so `1.0` means a clean first try.
+ */
+export const ModelShipQualitySchema = z.object({
+  attributedPrs: z.number().int().nonnegative(),
+  mergedPrs: z.number().int().nonnegative(),
+  mixedPrs: z.number().int().nonnegative(),
+  ciEvaluated: z.number().int().nonnegative(),
+  firstPassCiPassed: z.number().int().nonnegative(),
+  firstPassCiRate: z.number().nullable(),
+  avgCiPasses: z.number().nullable(),
+  avgCiFixAttempts: z.number().nullable(),
+  reviewEvaluated: z.number().int().nonnegative(),
+  firstPassReviewPassed: z.number().int().nonnegative(),
+  firstPassReviewRate: z.number().nullable(),
+  avgReviewPasses: z.number().nullable(),
+  avgReviewFixAttempts: z.number().nullable(),
+});
+export type ModelShipQuality = z.infer<typeof ModelShipQualitySchema>;
 
 export const ModelPhaseCellSchema = z.object({
   turns: z.number().int().nonnegative(),
@@ -423,12 +447,17 @@ export const ModelCapabilityRowSchema = z.object({
   label: z.string(),
   costTier: CostTierSchema,
   totalTurns: z.number().int().nonnegative(),
+  /** Overall (all-phase) clean turn count backing `successRate`. */
+  successTurns: z.number().int().nonnegative(),
+  successRate: z.number().nullable(),
+  /** Kept for backwards compatibility with existing API consumers. */
   phases: z.object({
     grill_plan: ModelPhaseCellSchema,
     implement: ModelPhaseCellSchema,
     review: ModelPhaseCellSchema,
     ci_fix: ModelPhaseCellSchema,
   }),
+  shipQuality: ModelShipQualitySchema,
   fallbackOutPct: z.number().nullable(),
   failoverOutTurns: z.number().int().nonnegative(),
   medianTurnMs: z.number().nullable(),
@@ -440,7 +469,9 @@ export const DashboardAnalyticsKpisSchema = z.object({
   localOffloadPct: z.number().nullable(),
   localOffloadDeltaPts: z.number().nullable(),
   firstPassCiRate: z.number().nullable(),
+  avgCiPasses: z.number().nullable(),
   firstPassReviewRate: z.number().nullable(),
+  avgReviewPasses: z.number().nullable(),
   fallbackCount: z.number().int().nonnegative(),
   fallbackBreakdown: FallbackCauseBreakdownSchema,
   medianTurnMs: z.number().nullable(),

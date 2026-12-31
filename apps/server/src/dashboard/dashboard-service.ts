@@ -103,6 +103,187 @@ function isFailoverEntry(entry: UsageLedgerEntryDto): boolean {
   );
 }
 
+/** A ship run counts toward CI pass metrics once CI produced a verdict (or it merged). */
+function isCiEvaluated(r: ShipRunDto): boolean {
+  return r.mergedAt !== null || r.ciStatus === 'passing' || r.ciStatus === 'failing';
+}
+
+/** CI passed cleanly on the first attempt (no automated CI fix loops). */
+function isFirstPassCi(r: ShipRunDto): boolean {
+  return r.ciFixAttempts === 0 && (r.mergedAt !== null || r.ciStatus === 'passing');
+}
+
+/** Review pass metrics only count runs that actually received a PR review. */
+function isReviewEvaluated(r: ShipRunDto): boolean {
+  return (
+    !r.pipelineDetails?.skipPrReview &&
+    (r.pipelineDetails?.reviewVerdict != null || r.reviewFixAttempts > 0)
+  );
+}
+
+/** Review cleared without any automated review fix loop. */
+function isFirstPassReview(r: ShipRunDto): boolean {
+  return r.reviewFixAttempts === 0 && r.pipelineDetails?.reviewVerdict !== 'request_changes';
+}
+
+function round1(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+interface ShipQualitySubset {
+  mergedPrs: number;
+  ciEvaluated: number;
+  firstPassCiPassed: number;
+  firstPassCiRate: number | null;
+  avgCiFixAttempts: number | null;
+  avgCiPasses: number | null;
+  reviewEvaluated: number;
+  firstPassReviewPassed: number;
+  firstPassReviewRate: number | null;
+  avgReviewFixAttempts: number | null;
+  avgReviewPasses: number | null;
+}
+
+/**
+ * Shared ship-quality aggregation so the global `shipQuality` KPIs and the
+ * per-model `shipQuality` rows can never drift apart. Averages divide ONLY by
+ * evaluated runs — skipped / unreviewed / still-pending runs are excluded — and
+ * "passes" counts `1 + fixAttempts` so `1.0` means a clean first try while
+ * `1.4` means 40% of evaluated PRs needed a fix. Failed / stalled runs count
+ * at the fix attempts they reached.
+ *
+ * Known caveat: `retryShipRun` resets `ciFixAttempts` / `reviewFixAttempts` to
+ * `0` on manual retry (see ship-runner.ts), so retried runs look first-pass.
+ */
+function computeShipQualitySubset(runs: ShipRunDto[]): ShipQualitySubset {
+  const ciEval = runs.filter(isCiEvaluated);
+  const ciFirst = ciEval.filter(isFirstPassCi);
+  const revEval = runs.filter(isReviewEvaluated);
+  const revFirst = revEval.filter(isFirstPassReview);
+  const sumCiFixes = ciEval.reduce((acc, r) => acc + r.ciFixAttempts, 0);
+  const sumRevFixes = revEval.reduce((acc, r) => acc + r.reviewFixAttempts, 0);
+  return {
+    mergedPrs: runs.filter((r) => r.mergedAt !== null).length,
+    ciEvaluated: ciEval.length,
+    firstPassCiPassed: ciFirst.length,
+    firstPassCiRate: ciEval.length > 0 ? round1((ciFirst.length / ciEval.length) * 100) : null,
+    avgCiFixAttempts: ciEval.length > 0 ? round2(sumCiFixes / ciEval.length) : null,
+    avgCiPasses: ciEval.length > 0 ? round2((ciEval.length + sumCiFixes) / ciEval.length) : null,
+    reviewEvaluated: revEval.length,
+    firstPassReviewPassed: revFirst.length,
+    firstPassReviewRate: revEval.length > 0
+      ? round1((revFirst.length / revEval.length) * 100)
+      : null,
+    avgReviewFixAttempts: revEval.length > 0 ? round2(sumRevFixes / revEval.length) : null,
+    avgReviewPasses:
+      revEval.length > 0 ? round2((revEval.length + sumRevFixes) / revEval.length) : null,
+  };
+}
+
+interface ShipRunAttribution {
+  providerId: string;
+  modelId: string;
+  /** True when more than one model ran `implement` turns for this PR. */
+  isMixed: boolean;
+}
+
+/**
+ * Attributes a ship run to the model that primarily implemented it. Primary =
+ * the `implement` model with the most total tokens in the run's turn window;
+ * ties break by turn count, then latest turn timestamp, then lexicographic
+ * model key. When no `implement` entries exist, falls back to the latest
+ * non-cancelled, non-`pr_review` turn before the ship run was created, and
+ * returns null when nothing is attributable (the run then stays in global
+ * totals but is skipped from per-model rows).
+ *
+ * For sessions with multiple PRs, turns in `(prevRunCreatedAtMs,
+ * runCreatedAtMs]` are preferred since they belong to this PR; when that slice
+ * holds no `implement` activity we fall back to all turns `<=
+ * runCreatedAtMs`.
+ */
+function attributeShipRunModel(
+  entries: UsageLedgerEntryDto[],
+  runCreatedAtMs: number,
+  prevRunCreatedAtMs: number | null,
+): ShipRunAttribution | null {
+  const eligible = entries.filter((e) => {
+    if (e.outcome === 'cancelled') return false;
+    const ts = Date.parse(e.createdAt);
+    return Number.isFinite(ts) && ts <= runCreatedAtMs;
+  });
+  if (eligible.length === 0) return null;
+
+  let candidates = eligible;
+  if (prevRunCreatedAtMs !== null && Number.isFinite(prevRunCreatedAtMs)) {
+    const slice = eligible.filter((e) => {
+      const ts = Date.parse(e.createdAt);
+      return ts > prevRunCreatedAtMs && ts <= runCreatedAtMs;
+    });
+    if (slice.some((e) => e.phase === 'implement')) {
+      candidates = slice;
+    }
+  }
+
+  const groups = new Map<string, { tokens: number; turns: number; latestTs: number }>();
+  for (const e of candidates) {
+    if (e.phase !== 'implement') continue;
+    const key = `${e.providerId}::${e.modelId}`;
+    const ts = Date.parse(e.createdAt);
+    const tokens = e.inputTokens + e.outputTokens;
+    const existing = groups.get(key);
+    if (existing) {
+      existing.tokens += tokens;
+      existing.turns += 1;
+      if (ts > existing.latestTs) existing.latestTs = ts;
+    } else {
+      groups.set(key, { tokens, turns: 1, latestTs: ts });
+    }
+  }
+
+  if (groups.size > 0) {
+    let winnerKey = '';
+    let winner: { tokens: number; turns: number; latestTs: number } | null = null;
+    for (const [key, g] of groups) {
+      if (
+        !winner ||
+        g.tokens > winner.tokens ||
+        (g.tokens === winner.tokens && g.turns > winner.turns) ||
+        (g.tokens === winner.tokens &&
+          g.turns === winner.turns &&
+          g.latestTs > winner.latestTs) ||
+        (g.tokens === winner.tokens &&
+          g.turns === winner.turns &&
+          g.latestTs === winner.latestTs &&
+          key < winnerKey)
+      ) {
+        winnerKey = key;
+        winner = g;
+      }
+    }
+    if (!winner) return null;
+    const sep = winnerKey.indexOf('::');
+    return {
+      providerId: winnerKey.slice(0, sep),
+      modelId: winnerKey.slice(sep + 2),
+      isMixed: groups.size > 1,
+    };
+  }
+
+  // Fallback: latest non-cancelled, non-review turn before the run was created.
+  const fallback = candidates
+    .filter((e) => e.phase !== 'pr_review')
+    .sort((a, b) => {
+      const diff = Date.parse(b.createdAt) - Date.parse(a.createdAt);
+      return diff !== 0 ? diff : a.id.localeCompare(b.id);
+    })[0];
+  if (!fallback) return null;
+  return { providerId: fallback.providerId, modelId: fallback.modelId, isMixed: false };
+}
+
 function formatPhaseLabel(phase: string, status: string): string {
   if (status === 'waiting_user') return 'Waiting on User';
   switch (phase) {
@@ -804,9 +985,12 @@ export class DashboardService {
         label: string;
         costTier: CostTier;
         turns: number;
+        successTurns: number;
         failoverOut: number;
         durations: number[];
         phases: Record<AnalyticsPhaseBucket, { turns: number; success: number }>;
+        shipRuns: ShipRunDto[];
+        mixedShipRuns: number;
       }
     >();
 
@@ -892,6 +1076,7 @@ export class DashboardService {
           label: provider ? `${provider.name} (${u.modelId})` : u.modelId,
           costTier: tier,
           turns: 0,
+          successTurns: 0,
           failoverOut: 0,
           durations: [],
           phases: {
@@ -900,10 +1085,13 @@ export class DashboardService {
             review: { turns: 0, success: 0 },
             ci_fix: { turns: 0, success: 0 },
           },
+          shipRuns: [],
+          mixedShipRuns: 0,
         };
         modelAcc.set(modelKey, mod);
       }
       mod.turns += 1;
+      if (isSuccess) mod.successTurns += 1;
       if (isFailover) mod.failoverOut += 1;
       if (isSuccess && u.durationMs > 0) mod.durations.push(u.durationMs);
       if (bucketKey) {
@@ -979,41 +1167,7 @@ export class DashboardService {
         isActiveShipRunStatus(r.status) &&
         nowMs - Date.parse(r.updatedAt) >= this.stalledThresholdMs,
     );
-    const ciEvaluatedShips = windowShips.filter(
-      (r) => r.mergedAt !== null || r.ciStatus === 'passing' || r.ciStatus === 'failing',
-    );
-    const firstPassCiShips = ciEvaluatedShips.filter(
-      (r) => r.ciFixAttempts === 0 && (r.mergedAt !== null || r.ciStatus === 'passing'),
-    );
-    const firstPassCiRate =
-      ciEvaluatedShips.length > 0
-        ? Math.round((firstPassCiShips.length / ciEvaluatedShips.length) * 1000) / 10
-        : null;
-    const reviewEvaluatedShips = windowShips.filter(
-      (r) =>
-        !r.pipelineDetails?.skipPrReview &&
-        (r.pipelineDetails?.reviewVerdict != null || r.reviewFixAttempts > 0),
-    );
-    const firstPassReviewShips = reviewEvaluatedShips.filter(
-      (r) =>
-        r.reviewFixAttempts === 0 && r.pipelineDetails?.reviewVerdict !== 'request_changes',
-    );
-    const firstPassReviewRate =
-      reviewEvaluatedShips.length > 0
-        ? Math.round((firstPassReviewShips.length / reviewEvaluatedShips.length) * 1000) / 10
-        : null;
-    const avgCiFixAttempts =
-      windowShips.length > 0
-        ? Math.round(
-            (windowShips.reduce((acc, r) => acc + r.ciFixAttempts, 0) / windowShips.length) * 100,
-          ) / 100
-        : null;
-    const avgReviewFixAttempts =
-      windowShips.length > 0
-        ? Math.round(
-            (windowShips.reduce((acc, r) => acc + r.reviewFixAttempts, 0) / windowShips.length) * 100,
-          ) / 100
-        : null;
+    const globalShipQuality = computeShipQualitySubset(windowShips);
     const terminalCount = mergedShips.length + failedShips.length + stalledShips.length;
     const mergeRate =
       terminalCount > 0 ? Math.round((mergedShips.length / terminalCount) * 1000) / 10 : null;
@@ -1021,6 +1175,85 @@ export class DashboardService {
     const statusCountMap = new Map<ShipRunStatus, number>();
     for (const r of windowShips) {
       statusCountMap.set(r.status, (statusCountMap.get(r.status) ?? 0) + 1);
+    }
+
+    // Per-model PR attribution. Ledger entries for the ship sessions are fetched
+    // WITHOUT the analytics window truncation so PRs whose `implement` turns
+    // predate `priorSince` are still attributed accurately (only sessions with
+    // ship runs in the window are queried). Unattributed runs stay in the global
+    // totals but are skipped from per-model rows.
+    const attributionBySession = new Map<string, UsageLedgerEntryDto[]>();
+    if (windowShips.length > 0) {
+      const windowShipSessionIds = Array.from(new Set(windowShips.map((r) => r.sessionId)));
+      const attributionEntries = await this.deps.usageStore.list({
+        sessionIds: windowShipSessionIds,
+        until: now,
+      });
+      for (const e of attributionEntries) {
+        if (!e.sessionId) continue;
+        const list = attributionBySession.get(e.sessionId);
+        if (list) list.push(e);
+        else attributionBySession.set(e.sessionId, [e]);
+      }
+    }
+
+    // Ship runs per session sorted oldest-first so each run can find the prior
+    // run boundary used for multi-PR sessions.
+    const shipRunsBySession = new Map<string, ShipRunDto[]>();
+    for (const run of allShipRuns) {
+      const list = shipRunsBySession.get(run.sessionId);
+      if (list) list.push(run);
+      else shipRunsBySession.set(run.sessionId, [run]);
+    }
+    for (const list of shipRunsBySession.values()) {
+      list.sort((a, b) => {
+        const diff = Date.parse(a.createdAt) - Date.parse(b.createdAt);
+        return diff !== 0 ? diff : a.id.localeCompare(b.id);
+      });
+    }
+
+    for (const run of windowShips) {
+      const runCreatedAtMs = Date.parse(run.createdAt);
+      if (!Number.isFinite(runCreatedAtMs)) continue;
+      const sessionRuns = shipRunsBySession.get(run.sessionId) ?? [];
+      const runIndex = sessionRuns.findIndex((r) => r.id === run.id);
+      const prevRun = runIndex > 0 ? sessionRuns[runIndex - 1] : undefined;
+      const attribution = attributeShipRunModel(
+        attributionBySession.get(run.sessionId) ?? [],
+        runCreatedAtMs,
+        prevRun ? Date.parse(prevRun.createdAt) : null,
+      );
+      if (!attribution) continue;
+
+      const modelKey = `${attribution.providerId}::${attribution.modelId}`;
+      let mod = modelAcc.get(modelKey);
+      if (!mod) {
+        // Ship-only model: its `implement` turn happened before the analytics
+        // window, so it has zero turns in range but its PR quality is still
+        // surfaced (Reliability / Median Turn / Fallback Out render as "—").
+        const provider = providerMap.get(attribution.providerId);
+        mod = {
+          providerId: attribution.providerId,
+          modelId: attribution.modelId,
+          label: provider ? `${provider.name} (${attribution.modelId})` : attribution.modelId,
+          costTier: provider?.costTier ?? 'metered',
+          turns: 0,
+          successTurns: 0,
+          failoverOut: 0,
+          durations: [],
+          phases: {
+            grill_plan: { turns: 0, success: 0 },
+            implement: { turns: 0, success: 0 },
+            review: { turns: 0, success: 0 },
+            ci_fix: { turns: 0, success: 0 },
+          },
+          shipRuns: [],
+          mixedShipRuns: 0,
+        };
+        modelAcc.set(modelKey, mod);
+      }
+      mod.shipRuns.push(run);
+      if (attribution.isMixed) mod.mixedShipRuns += 1;
     }
 
     const byProvider: ProviderReliabilityRow[] = Array.from(reliabilityAcc.values())
@@ -1040,7 +1273,10 @@ export class DashboardService {
       }))
       .sort((a, b) => b.turns - a.turns);
 
+    // Ship-only models (zero turns in range) are excluded from the latency
+    // table — they only carry PR-quality signal, not turn-speed samples.
     const byModel: ModelLatencyRow[] = Array.from(modelAcc.values())
+      .filter((m) => m.turns > 0)
       .map((m) => ({
         providerId: m.providerId,
         modelId: m.modelId,
@@ -1062,17 +1298,39 @@ export class DashboardService {
               : null,
           successTurns: m.phases[b].success,
         });
+        const shipSubset = computeShipQualitySubset(m.shipRuns);
         return {
           providerId: m.providerId,
           modelId: m.modelId,
           label: m.label,
           costTier: m.costTier,
           totalTurns: m.turns,
+          successTurns: m.successTurns,
+          successRate: m.turns > 0 ? round1((m.successTurns / m.turns) * 100) : null,
+          // Legacy per-phase completion cells, kept for API compatibility. Known
+          // caveat: `pr_review_fixing` turns are dispatched with phase 'ship'
+          // (see ship-runner.ts), which maps to no analytics bucket, so they
+          // never appear in these cells.
           phases: {
             grill_plan: cell('grill_plan'),
             implement: cell('implement'),
             review: cell('review'),
             ci_fix: cell('ci_fix'),
+          },
+          shipQuality: {
+            attributedPrs: m.shipRuns.length,
+            mergedPrs: shipSubset.mergedPrs,
+            mixedPrs: m.mixedShipRuns,
+            ciEvaluated: shipSubset.ciEvaluated,
+            firstPassCiPassed: shipSubset.firstPassCiPassed,
+            firstPassCiRate: shipSubset.firstPassCiRate,
+            avgCiPasses: shipSubset.avgCiPasses,
+            avgCiFixAttempts: shipSubset.avgCiFixAttempts,
+            reviewEvaluated: shipSubset.reviewEvaluated,
+            firstPassReviewPassed: shipSubset.firstPassReviewPassed,
+            firstPassReviewRate: shipSubset.firstPassReviewRate,
+            avgReviewPasses: shipSubset.avgReviewPasses,
+            avgReviewFixAttempts: shipSubset.avgReviewFixAttempts,
           },
           fallbackOutPct:
             m.turns > 0 ? Math.round((m.failoverOut / m.turns) * 1000) / 10 : null,
@@ -1080,7 +1338,11 @@ export class DashboardService {
           medianTurnMs: computePercentile(m.durations, 50),
         };
       })
-      .sort((a, b) => b.totalTurns - a.totalTurns);
+      .sort((a, b) => {
+        const turnDiff = b.totalTurns - a.totalTurns;
+        if (turnDiff !== 0) return turnDiff;
+        return b.shipQuality.attributedPrs - a.shipQuality.attributedPrs;
+      });
 
     return {
       range: params.range,
@@ -1091,8 +1353,10 @@ export class DashboardService {
         totalTurns: currentEntries.length,
         localOffloadPct,
         localOffloadDeltaPts,
-        firstPassCiRate,
-        firstPassReviewRate,
+        firstPassCiRate: globalShipQuality.firstPassCiRate,
+        avgCiPasses: globalShipQuality.avgCiPasses,
+        firstPassReviewRate: globalShipQuality.firstPassReviewRate,
+        avgReviewPasses: globalShipQuality.avgReviewPasses,
         fallbackCount: totalFallbackCount,
         fallbackBreakdown: fallbackCauses,
         medianTurnMs: computePercentile(allSuccessDurations, 50),
@@ -1112,18 +1376,20 @@ export class DashboardService {
       },
       shipQuality: {
         totalShipRuns: windowShips.length,
-        mergedCount: mergedShips.length,
+        mergedCount: globalShipQuality.mergedPrs,
         failedCount: failedShips.length,
         stalledCount: stalledShips.length,
         cancelledCount: cancelledShips.length,
-        firstPassCiRate,
-        firstPassCiPassed: firstPassCiShips.length,
-        firstPassCiTotal: ciEvaluatedShips.length,
-        firstPassReviewRate,
-        firstPassReviewPassed: firstPassReviewShips.length,
-        firstPassReviewTotal: reviewEvaluatedShips.length,
-        avgCiFixAttempts,
-        avgReviewFixAttempts,
+        firstPassCiRate: globalShipQuality.firstPassCiRate,
+        firstPassCiPassed: globalShipQuality.firstPassCiPassed,
+        firstPassCiTotal: globalShipQuality.ciEvaluated,
+        firstPassReviewRate: globalShipQuality.firstPassReviewRate,
+        firstPassReviewPassed: globalShipQuality.firstPassReviewPassed,
+        firstPassReviewTotal: globalShipQuality.reviewEvaluated,
+        avgCiFixAttempts: globalShipQuality.avgCiFixAttempts,
+        avgCiPasses: globalShipQuality.avgCiPasses,
+        avgReviewFixAttempts: globalShipQuality.avgReviewFixAttempts,
+        avgReviewPasses: globalShipQuality.avgReviewPasses,
         mergeRate,
         statusBreakdown: Array.from(statusCountMap.entries()).map(([status, count]) => ({
           status,

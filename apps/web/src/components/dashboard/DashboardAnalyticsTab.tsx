@@ -16,7 +16,7 @@ import type {
   AnalyticsRange,
   CostTier,
   DashboardAnalyticsResponse,
-  ModelPhaseCell,
+  ModelShipQuality,
   ProjectDto,
 } from '../../api/types';
 import { formatDurationMs, formatTokens, formatUsd } from '../../utils/format';
@@ -55,20 +55,15 @@ function formatCellRate(rate: number | null, turns: number): string {
   return `${rate}%`;
 }
 
-function phaseCellTitle(cell: ModelPhaseCell): string | undefined {
-  if (cell.turns === 0) return undefined;
-  return `${cell.successTurns} of ${cell.turns} turns completed cleanly`;
+/** `1.00` = clean first try; `1.25` = a quarter of evaluated PRs needed a fix. */
+function formatAvgPasses(value: number | null): string {
+  return value === null ? '—' : value.toFixed(2);
 }
 
-const MATRIX_PHASE_COLUMNS: Array<{
-  key: 'grill_plan' | 'implement' | 'review' | 'ci_fix';
-  label: string;
-}> = [
-  { key: 'grill_plan', label: 'Grill/Plan' },
-  { key: 'implement', label: 'Implement' },
-  { key: 'review', label: 'Review' },
-  { key: 'ci_fix', label: 'CI Fix' },
-];
+function prsCellTitle(sq: ModelShipQuality): string {
+  const mixed = sq.mixedPrs > 0 ? ` · ${sq.mixedPrs} mixed-model` : '';
+  return `${sq.mergedPrs} merged · ${sq.attributedPrs} attributed${mixed}`;
+}
 
 export interface DashboardAnalyticsContentProps {
   data: DashboardAnalyticsResponse;
@@ -147,6 +142,11 @@ export function DashboardAnalyticsContent({
           <div className="mt-1 text-xl font-bold text-indigo-700 dark:text-indigo-400">
             {kpis.firstPassCiRate !== null ? `${kpis.firstPassCiRate}%` : '—'}
           </div>
+          {kpis.avgCiPasses !== null && (
+            <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">
+              avg {formatAvgPasses(kpis.avgCiPasses)} passes
+            </div>
+          )}
         </div>
 
         <div
@@ -163,6 +163,11 @@ export function DashboardAnalyticsContent({
           <div className="mt-1 text-xl font-bold text-violet-700 dark:text-violet-400">
             {kpis.firstPassReviewRate !== null ? `${kpis.firstPassReviewRate}%` : '—'}
           </div>
+          {kpis.avgReviewPasses !== null && (
+            <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">
+              avg {formatAvgPasses(kpis.avgReviewPasses)} passes
+            </div>
+          )}
         </div>
 
         <div
@@ -503,7 +508,8 @@ export function DashboardAnalyticsContent({
         </h3>
         <p className="mt-1 text-[11px] text-[var(--text-muted)]">
           Ship runs created in this range. First-Pass CI and First-Pass Review count evaluated runs
-          only (skipped/unreviewed runs excluded).
+          only (skipped/unreviewed runs excluded). Avg Passes = 1 + fix attempts; manual ship
+          retries reset fix attempt counters.
         </p>
         <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
           <div className="rounded-xl bg-[var(--bg-elevated)] p-3">
@@ -534,16 +540,22 @@ export function DashboardAnalyticsContent({
                 : '—'}
             </div>
           </div>
-          <div className="rounded-xl bg-[var(--bg-elevated)] p-3">
-            <div className="text-[11px] text-[var(--text-muted)]">Avg CI Fixes / PR</div>
+          <div
+            className="rounded-xl bg-[var(--bg-elevated)] p-3"
+            title={`${data.shipQuality.avgCiFixAttempts} avg fix attempts across ${data.shipQuality.firstPassCiTotal} CI-evaluated PRs (1.0 = passed first try)`}
+          >
+            <div className="text-[11px] text-[var(--text-muted)]">Avg CI Passes / PR</div>
             <div className="mt-0.5 text-lg font-bold text-[var(--text-primary)]">
-              {data.shipQuality.avgCiFixAttempts ?? '—'}
+              {formatAvgPasses(data.shipQuality.avgCiPasses)}
             </div>
           </div>
-          <div className="rounded-xl bg-[var(--bg-elevated)] p-3">
-            <div className="text-[11px] text-[var(--text-muted)]">Avg Review Fixes / PR</div>
+          <div
+            className="rounded-xl bg-[var(--bg-elevated)] p-3"
+            title={`${data.shipQuality.avgReviewFixAttempts} avg review fixes across ${data.shipQuality.firstPassReviewTotal} reviewed PRs (1.0 = cleared first try)`}
+          >
+            <div className="text-[11px] text-[var(--text-muted)]">Avg Review Passes / PR</div>
             <div className="mt-0.5 text-lg font-bold text-[var(--text-primary)]">
-              {data.shipQuality.avgReviewFixAttempts ?? '—'}
+              {formatAvgPasses(data.shipQuality.avgReviewPasses)}
             </div>
           </div>
           <div
@@ -571,9 +583,9 @@ export function DashboardAnalyticsContent({
               Model Capability Matrix
             </h3>
             <p className="text-[11px] text-[var(--text-muted)]">
-              Turn completion rate by phase — % of non-cancelled turns that finished without error,
-              timeout, 429, or disconnect (not PR review or code quality). Fallback Out % is the
-              share of turns that failed over to another provider.
+              Code quality attributed to the primary implement model of each PR (by tokens;
+              fallback to latest non-review turn), plus overall turn reliability and speed. 1.0
+              avg passes = clean first try; manual ship retries reset fix counters.
             </p>
           </div>
         </div>
@@ -584,6 +596,7 @@ export function DashboardAnalyticsContent({
             <div className="space-y-2.5 sm:hidden">
               {data.modelMatrix.map((row) => {
                 const badge = tierBadge(row.costTier);
+                const sq = row.shipQuality;
                 return (
                   <div
                     key={`${row.providerId}::${row.modelId}`}
@@ -600,28 +613,71 @@ export function DashboardAnalyticsContent({
                       </span>
                     </div>
                     <div className="mt-2 text-[10px] font-medium uppercase tracking-wide text-[var(--text-muted)]">
-                      Turn completion by phase
+                      Ship quality &amp; reliability
                     </div>
                     <div className="mt-1 grid grid-cols-2 gap-1.5 text-[11px]">
-                      {MATRIX_PHASE_COLUMNS.map((col) => (
-                        <div key={col.key} title={phaseCellTitle(row.phases[col.key])}>
-                          {col.label}:{' '}
-                          <strong>
-                            {formatCellRate(
-                              row.phases[col.key].successRate,
-                              row.phases[col.key].turns,
-                            )}
-                          </strong>
-                        </div>
-                      ))}
+                      <div title={prsCellTitle(sq)}>
+                        PRs: <strong>{sq.attributedPrs > 0 ? sq.attributedPrs : '—'}</strong>
+                      </div>
                       <div
-                        className="text-[var(--text-muted)]"
+                        title={
+                          sq.ciEvaluated > 0
+                            ? `${sq.firstPassCiPassed} of ${sq.ciEvaluated} CI-evaluated PRs passed on first try`
+                            : undefined
+                        }
+                      >
+                        1st-Pass CI:{' '}
+                        <strong>
+                          {sq.firstPassCiRate !== null ? `${sq.firstPassCiRate}%` : '—'}
+                        </strong>
+                      </div>
+                      <div
+                        title={
+                          sq.ciEvaluated > 0
+                            ? `${sq.avgCiFixAttempts} avg CI fixes across ${sq.ciEvaluated} evaluated PRs (failed/stalled counted at attempts reached)`
+                            : undefined
+                        }
+                      >
+                        Avg CI Passes: <strong>{formatAvgPasses(sq.avgCiPasses)}</strong>
+                      </div>
+                      <div
+                        title={
+                          sq.reviewEvaluated > 0
+                            ? `${sq.firstPassReviewPassed} of ${sq.reviewEvaluated} reviewed PRs cleared on first try`
+                            : undefined
+                        }
+                      >
+                        1st-Pass Review:{' '}
+                        <strong>
+                          {sq.firstPassReviewRate !== null ? `${sq.firstPassReviewRate}%` : '—'}
+                        </strong>
+                      </div>
+                      <div
+                        title={
+                          sq.reviewEvaluated > 0
+                            ? `${sq.avgReviewFixAttempts} avg review fixes across ${sq.reviewEvaluated} reviewed PRs`
+                            : undefined
+                        }
+                      >
+                        Avg Rev Passes: <strong>{formatAvgPasses(sq.avgReviewPasses)}</strong>
+                      </div>
+                      <div
+                        title={
+                          row.totalTurns > 0
+                            ? `${row.successTurns} of ${row.totalTurns} non-cancelled turns completed cleanly`
+                            : undefined
+                        }
+                      >
+                        Reliability:{' '}
+                        <strong>{formatCellRate(row.successRate, row.totalTurns)}</strong>
+                      </div>
+                      <div
                         title={`${row.failoverOutTurns} of ${row.totalTurns} turns failed over to another provider`}
                       >
                         Fallback Out:{' '}
                         {row.fallbackOutPct !== null ? `${row.fallbackOutPct}%` : '—'}
                       </div>
-                      <div className="text-[var(--text-muted)]">
+                      <div>
                         Median:{' '}
                         {row.medianTurnMs !== null ? formatDurationMs(row.medianTurnMs) : '—'}
                       </div>
@@ -638,20 +694,47 @@ export function DashboardAnalyticsContent({
                   <tr className="border-b border-[var(--border-subtle)] text-[11px] text-[var(--text-muted)]">
                     <th className="py-2 pr-3 font-medium">Model</th>
                     <th className="py-2 pr-3 font-medium">Tier</th>
-                    {MATRIX_PHASE_COLUMNS.map((col) => (
-                      <th
-                        key={col.key}
-                        className="py-2 pr-3 text-right font-medium"
-                        title={`Turn completion % during ${col.label} (finished cleanly / total turns)`}
-                      >
-                        {col.label}
-                      </th>
-                    ))}
+                    <th
+                      className="py-2 pr-3 text-right font-medium"
+                      title="PRs attributed to this model as the primary implement model (by tokens)"
+                    >
+                      PRs
+                    </th>
+                    <th
+                      className="py-2 pr-3 text-right font-medium"
+                      title="CI-evaluated PRs that passed with 0 automated CI fix attempts"
+                    >
+                      1st-Pass CI
+                    </th>
+                    <th
+                      className="py-2 pr-3 text-right font-medium"
+                      title="1 + avg CI fix attempts across CI-evaluated PRs (1.00 = clean first try)"
+                    >
+                      Avg CI Passes
+                    </th>
+                    <th
+                      className="py-2 pr-3 text-right font-medium"
+                      title="Reviewed PRs that cleared with 0 automated review fix attempts"
+                    >
+                      1st-Pass Review
+                    </th>
+                    <th
+                      className="py-2 pr-3 text-right font-medium"
+                      title="1 + avg review fix attempts across reviewed PRs (1.00 = clean first try)"
+                    >
+                      Avg Rev Passes
+                    </th>
+                    <th
+                      className="py-2 pr-3 text-right font-medium"
+                      title="Non-cancelled turns that finished without error, timeout, 429, or disconnect"
+                    >
+                      Reliability
+                    </th>
                     <th
                       className="py-2 pr-3 text-right font-medium"
                       title="% of this model's turns that failed over to another provider"
                     >
-                      Fallback Out %
+                      Fallback Out
                     </th>
                     <th className="py-2 text-right font-medium">Median Turn</th>
                   </tr>
@@ -659,6 +742,7 @@ export function DashboardAnalyticsContent({
                 <tbody className="divide-y divide-[var(--border-subtle)]">
                   {data.modelMatrix.map((row) => {
                     const badge = tierBadge(row.costTier);
+                    const sq = row.shipQuality;
                     return (
                       <tr key={`${row.providerId}::${row.modelId}`}>
                         <td className="py-2.5 pr-3 font-medium text-[var(--text-primary)]">
@@ -671,18 +755,61 @@ export function DashboardAnalyticsContent({
                             {badge.label}
                           </span>
                         </td>
-                        {MATRIX_PHASE_COLUMNS.map((col) => (
-                          <td
-                            key={col.key}
-                            className="py-2.5 pr-3 text-right font-mono"
-                            title={phaseCellTitle(row.phases[col.key])}
-                          >
-                            {formatCellRate(
-                              row.phases[col.key].successRate,
-                              row.phases[col.key].turns,
-                            )}
-                          </td>
-                        ))}
+                        <td className="py-2.5 pr-3 text-right font-mono" title={prsCellTitle(sq)}>
+                          {sq.attributedPrs > 0 ? sq.attributedPrs : '—'}
+                        </td>
+                        <td
+                          className="py-2.5 pr-3 text-right font-mono"
+                          title={
+                            sq.ciEvaluated > 0
+                              ? `${sq.firstPassCiPassed} of ${sq.ciEvaluated} CI-evaluated PRs passed on first try`
+                              : undefined
+                          }
+                        >
+                          {sq.firstPassCiRate !== null ? `${sq.firstPassCiRate}%` : '—'}
+                        </td>
+                        <td
+                          className="py-2.5 pr-3 text-right font-mono"
+                          title={
+                            sq.ciEvaluated > 0
+                              ? `${sq.avgCiFixAttempts} avg CI fixes across ${sq.ciEvaluated} evaluated PRs (failed/stalled counted at attempts reached)`
+                              : undefined
+                          }
+                        >
+                          {formatAvgPasses(sq.avgCiPasses)}
+                        </td>
+                        <td
+                          className="py-2.5 pr-3 text-right font-mono"
+                          title={
+                            sq.reviewEvaluated > 0
+                              ? `${sq.firstPassReviewPassed} of ${sq.reviewEvaluated} reviewed PRs cleared on first try`
+                              : undefined
+                          }
+                        >
+                          {sq.firstPassReviewRate !== null
+                            ? `${sq.firstPassReviewRate}%`
+                            : '—'}
+                        </td>
+                        <td
+                          className="py-2.5 pr-3 text-right font-mono"
+                          title={
+                            sq.reviewEvaluated > 0
+                              ? `${sq.avgReviewFixAttempts} avg review fixes across ${sq.reviewEvaluated} reviewed PRs`
+                              : undefined
+                          }
+                        >
+                          {formatAvgPasses(sq.avgReviewPasses)}
+                        </td>
+                        <td
+                          className="py-2.5 pr-3 text-right font-mono"
+                          title={
+                            row.totalTurns > 0
+                              ? `${row.successTurns} of ${row.totalTurns} non-cancelled turns completed cleanly`
+                              : undefined
+                          }
+                        >
+                          {formatCellRate(row.successRate, row.totalTurns)}
+                        </td>
                         <td
                           className="py-2.5 pr-3 text-right font-mono text-amber-700 dark:text-amber-400"
                           title={`${row.failoverOutTurns} of ${row.totalTurns} turns failed over to another provider`}
