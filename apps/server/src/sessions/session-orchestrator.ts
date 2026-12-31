@@ -7,6 +7,7 @@ import {
   formatProviderModelOverride,
   getDefaultOpenRouterBaseUrl,
   isAutopilotMode,
+  isAllowedEphemeralDbEnvVar,
   isCustomEndpointBaseUrl,
   isOpenRouterProvider,
   parseRoutingOverride,
@@ -2910,7 +2911,15 @@ export class SessionOrchestrator {
                 projectId: project.id,
                 runnerId: runnerLease?.runnerId ?? session.lastRunnerId ?? null,
               });
-              const envVarName = project.ephemeralDbEnvVar || 'TEST_DATABASE_URL';
+              const requestedEnvVar = (project.ephemeralDbEnvVar || 'TEST_DATABASE_URL').trim();
+              let envVarName = requestedEnvVar;
+              if (!isAllowedEphemeralDbEnvVar(envVarName)) {
+                this.deps.logger?.warn?.(
+                  { sessionId: session.id, projectId: project.id, envVar: requestedEnvVar },
+                  'ephemeral_db_env_var_blocked',
+                );
+                envVarName = 'TEST_DATABASE_URL';
+              }
               ephemeralDbEnv = {
                 [envVarName]: provisioned.databaseUrl,
                 ...(envVarName !== 'TEST_POSTGRES_CONNECTION_STRING'

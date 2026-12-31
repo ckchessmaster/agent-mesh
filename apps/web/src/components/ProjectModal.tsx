@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Check, FolderPlus, Loader2, X } from 'lucide-react';
+import { isAllowedEphemeralDbEnvVar } from '@agentmesh/shared';
 import { apiClient } from '../api/client';
 import type { ProjectDto, RepoDto, RunnerDto, RunnerTokenDto } from '../api/types';
 import { PROJECT_COLORS, PROJECT_ICONS, ProjectIcon } from './ProjectIcon';
@@ -48,8 +49,10 @@ export function ProjectModal({
       return;
     }
     const trimmedEnvVar = ephemeralDbEnvVar.trim() || 'TEST_DATABASE_URL';
-    if (ephemeralDbEnabled && !/^[A-Z_][A-Z0-9_]*$/.test(trimmedEnvVar)) {
-      setError('Env variable name must be uppercase letters, digits, or underscores (starting with a letter or underscore).');
+    if (ephemeralDbEnabled && !isAllowedEphemeralDbEnvVar(trimmedEnvVar)) {
+      setError(
+        'Env variable name must be uppercase letters, digits, or underscores and cannot be DATABASE_URL or a sensitive/runtime variable (e.g. PATH, LD_PRELOAD, NODE_OPTIONS, RUNNER_*, AGENTMESH_*).',
+      );
       return;
     }
     setSaving(true);

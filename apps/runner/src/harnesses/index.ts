@@ -5,6 +5,7 @@ import path from 'node:path';
 import {
   buildPlanModePrompt,
   extractAgentMeshArtifactsFromText,
+  isAllowedEphemeralDbEnvVar,
   isAutopilotMode,
   isCustomEndpointBaseUrl,
   type HarnessType,
@@ -927,7 +928,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
     delete adapterBaseEnv.NODE_ENV;
     if (req.ephemeralDbEnv) {
       for (const [k, v] of Object.entries(req.ephemeralDbEnv)) {
-        if (k && typeof v === 'string') {
+        if (k && typeof v === 'string' && isAllowedEphemeralDbEnvVar(k)) {
           adapterBaseEnv[k] = v;
         }
       }

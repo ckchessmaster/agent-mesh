@@ -31,6 +31,9 @@ spec:
   postgresql:
     parameters:
       max_connections: {{ .Values.ephemeralDb.maxConnections | default "150" | quote }}
+      # Ensure the non-superuser provisioner role automatically receives SET/INHERIT
+      # membership on roles it creates under PostgreSQL 16/17.
+      createrole_self_grant: "set, inherit"
 {{- if .Values.ephemeralDb.lan.enabled }}
 ---
 apiVersion: v1

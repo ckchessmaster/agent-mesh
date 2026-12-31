@@ -14,6 +14,8 @@ export interface EphemeralDbReaperOptions {
   logger?: EphemeralDbLogger;
   /** Backoff window once a lease hits maxDropAttempts (default 5 min). */
   failedBackoffMs?: number;
+  /** Reclaim leases stuck in `dropping` status after a crash/restart (default 2 min). */
+  staleDroppingMs?: number;
   /** Run orphan sweep every N ticks (default 5). */
   orphanSweepEveryTicks?: number;
 }
@@ -33,6 +35,7 @@ export class EphemeralDbReaper {
   private tickCount = 0;
   private readonly getNow: () => Date;
   private readonly failedBackoffMs: number;
+  private readonly staleDroppingMs: number;
   private readonly orphanSweepEveryTicks: number;
   private readonly orphanFirstSeen = new Map<string, number>();
   private readonly lastFailedAttemptAt = new Map<string, number>();
@@ -40,6 +43,7 @@ export class EphemeralDbReaper {
   constructor(private readonly opts: EphemeralDbReaperOptions) {
     this.getNow = opts.now ?? (() => new Date());
     this.failedBackoffMs = opts.failedBackoffMs ?? 5 * 60_000;
+    this.staleDroppingMs = opts.staleDroppingMs ?? 2 * 60_000;
     this.orphanSweepEveryTicks = opts.orphanSweepEveryTicks ?? 5;
   }
 
@@ -84,13 +88,22 @@ export class EphemeralDbReaper {
       const now = this.getNow();
       const nowMs = now.getTime();
       const nowIso = now.toISOString();
+      const staleDroppingBeforeIso = new Date(nowMs - this.staleDroppingMs).toISOString();
 
-      const expired = await this.opts.service.store.listExpiredForReap(nowIso);
+      const expired = await this.opts.service.store.listExpiredForReap(
+        nowIso,
+        staleDroppingBeforeIso,
+      );
       result.expiredChecked = expired.length;
 
       for (const lease of expired) {
-        // Never drop a lease out from under an actively running turn
-        if (lease.sessionId && this.opts.isSessionTurnActive?.(lease.sessionId)) {
+        // Never drop an active lease out from under an actively running turn;
+        // leases already committed to `dropping` must always finish tearing down.
+        if (
+          lease.status !== 'dropping' &&
+          lease.sessionId &&
+          this.opts.isSessionTurnActive?.(lease.sessionId)
+        ) {
           await this.opts.service.refreshSessionLeases(lease.sessionId);
           result.slidActive += 1;
           continue;

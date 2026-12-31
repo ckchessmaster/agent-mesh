@@ -1,5 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { normalizeRoutingTier, type Attachment, type SessionMode } from '@agentmesh/shared';
+import {
+  isAllowedEphemeralDbEnvVar,
+  normalizeRoutingTier,
+  type Attachment,
+  type SessionMode,
+} from '@agentmesh/shared';
 import {
   Activity,
   Archive,
@@ -586,9 +591,9 @@ export function ProjectDashboard({
     e.preventDefault();
     if (!nameDraft.trim()) return;
     const trimmedEnvVar = ephemeralDbEnvVarDraft.trim() || 'TEST_DATABASE_URL';
-    if (ephemeralDbEnabledDraft && !/^[A-Z_][A-Z0-9_]*$/.test(trimmedEnvVar)) {
+    if (ephemeralDbEnabledDraft && !isAllowedEphemeralDbEnvVar(trimmedEnvVar)) {
       setTabError(
-        'Env variable name must be uppercase letters, digits, or underscores (starting with a letter or underscore).',
+        'Env variable name must be uppercase letters, digits, or underscores and cannot be DATABASE_URL or a sensitive/runtime variable (e.g. PATH, LD_PRELOAD, NODE_OPTIONS, RUNNER_*, AGENTMESH_*).',
       );
       return;
     }

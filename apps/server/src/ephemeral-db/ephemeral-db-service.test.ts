@@ -321,4 +321,65 @@ describe('EphemeralDbService provisioning, endpoint routing & reaper', () => {
     expect(updated?.dropAttempts).toBe(1);
     expect(updated?.status).toBe('drop_failed');
   });
+
+  it('does not execute ALTER DEFAULT PRIVILEGES FOR ROLE (PG17 non-superuser compatibility)', async () => {
+    const fake = createFakeDriver();
+    const store = new InMemoryEphemeralDbStore();
+    const svc = new EphemeralDbService({
+      config: baseConfig(),
+      store,
+      driver: fake.driver,
+    });
+    await svc.create({ projectId: 'p1' });
+    const allSql = [
+      ...fake.adminQueries.map((q) => q.sql),
+      ...fake.dbQueries.map((q) => q.sql),
+    ].join('\n');
+    expect(allSql).toContain('GRANT ALL ON SCHEMA public TO');
+    expect(allSql).not.toContain('ALTER DEFAULT PRIVILEGES');
+  });
+
+  it('reclaims leases stuck in dropping status past staleDroppingMs without racing fresh drops', async () => {
+    let nowMs = Date.parse('2026-12-31T00:00:00.000Z');
+    const fake = createFakeDriver();
+    const store = new InMemoryEphemeralDbStore();
+    const svc = new EphemeralDbService({
+      config: baseConfig({ sessionIdleTtlMinutes: 1440 }),
+      store,
+      driver: fake.driver,
+      now: () => new Date(nowMs),
+    });
+
+    const stuck = await svc.create({ sessionId: 'sess-stuck', projectId: 'p1' });
+    const fresh = await svc.create({ sessionId: 'sess-fresh', projectId: 'p1' });
+
+    // Simulate server crash mid-drop on `stuck` at t=0; `fresh` starts dropping at t=5m
+    await store.markDropping(stuck.leaseId, new Date(nowMs).toISOString());
+    nowMs += 5 * 60_000;
+    await store.markDropping(fresh.leaseId, new Date(nowMs).toISOString());
+
+    // `listActiveBySession` must include `dropping` leases so archive/delete retries them
+    const sessionLeases = await store.listActiveBySession('sess-stuck');
+    expect(sessionLeases.map((l) => l.id)).toContain(stuck.leaseId);
+
+    // At t=5m, `stuck` is stale (>2m), `fresh` is 0s old, and both have expiresAt 24h out.
+    // Even if `sess-stuck` reports an active turn, a lease already in `dropping` must finish tearing down.
+    const reaper = new EphemeralDbReaper({
+      service: svc,
+      intervalMs: 60_000,
+      orphanGraceMs: 300_000,
+      maxDropAttempts: 5,
+      staleDroppingMs: 2 * 60_000,
+      isSessionTurnActive: (sid) => sid === 'sess-stuck',
+      now: () => new Date(nowMs),
+    });
+
+    const tick = await reaper.runOnce();
+    expect(tick.dropped).toBe(1);
+    expect(tick.slidActive).toBe(0);
+    expect((await store.getById(stuck.leaseId))?.status).toBe('dropped');
+    expect((await store.getById(fresh.leaseId))?.status).toBe('dropping');
+    // Quota slot for `stuck` is freed while `fresh` remains active until dropped
+    expect(await store.countActive()).toBe(1);
+  });
 });

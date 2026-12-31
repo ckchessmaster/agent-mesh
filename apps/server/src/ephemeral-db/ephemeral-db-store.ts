@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { and, desc, eq, inArray, lte } from 'drizzle-orm';
+import { and, desc, eq, inArray, lte, or } from 'drizzle-orm';
 import type { Database } from '../db/index.js';
 import {
   ephemeralDbLeases,
@@ -52,13 +52,13 @@ export interface EphemeralDbStore {
   getByDbName(dbName: string): Promise<EphemeralDbLeaseDto | null>;
   list(filter?: ListEphemeralDbLeasesFilter): Promise<EphemeralDbLeaseDto[]>;
   listActiveBySession(sessionId: string): Promise<EphemeralDbLeaseDto[]>;
-  listExpiredForReap(nowIso: string): Promise<EphemeralDbLeaseDto[]>;
+  listExpiredForReap(nowIso: string, staleDroppingBeforeIso?: string): Promise<EphemeralDbLeaseDto[]>;
   listTrackedNames(): Promise<{ dbNames: Set<string>; roleNames: Set<string> }>;
   countActive(filter?: { sessionId?: string; projectId?: string }): Promise<number>;
   countDropFailures(filter?: { projectIds?: string[] }): Promise<number>;
   updateExpiry(id: string, expiresAtIso: string, lastUsedAtIso?: string): Promise<EphemeralDbLeaseDto | null>;
   refreshSessionLeases(sessionId: string, expiresAtIso: string, nowIso: string): Promise<number>;
-  markDropping(id: string): Promise<EphemeralDbLeaseDto | null>;
+  markDropping(id: string, nowIso?: string): Promise<EphemeralDbLeaseDto | null>;
   markDropped(id: string, droppedAtIso: string): Promise<EphemeralDbLeaseDto | null>;
   markDropFailed(id: string, sanitizedError: string): Promise<EphemeralDbLeaseDto | null>;
 }
@@ -169,23 +169,34 @@ export class DrizzleEphemeralDbStore implements EphemeralDbStore {
       .where(
         and(
           eq(ephemeralDbLeases.sessionId, sessionId),
-          inArray(ephemeralDbLeases.status, ['active', 'drop_failed']),
+          inArray(ephemeralDbLeases.status, ['active', 'dropping', 'drop_failed']),
         ),
       )
       .orderBy(desc(ephemeralDbLeases.createdAt));
     return rows.map(rowToDto);
   }
 
-  async listExpiredForReap(nowIso: string): Promise<EphemeralDbLeaseDto[]> {
+  async listExpiredForReap(
+    nowIso: string,
+    staleDroppingBeforeIso?: string,
+  ): Promise<EphemeralDbLeaseDto[]> {
+    const expiredActiveOrFailed = and(
+      inArray(ephemeralDbLeases.status, ['active', 'drop_failed']),
+      lte(ephemeralDbLeases.expiresAt, new Date(nowIso)),
+    );
+    const whereClause = staleDroppingBeforeIso
+      ? or(
+          expiredActiveOrFailed,
+          and(
+            eq(ephemeralDbLeases.status, 'dropping'),
+            lte(ephemeralDbLeases.lastUsedAt, new Date(staleDroppingBeforeIso)),
+          ),
+        )
+      : expiredActiveOrFailed;
     const rows = await this.db
       .select()
       .from(ephemeralDbLeases)
-      .where(
-        and(
-          inArray(ephemeralDbLeases.status, ['active', 'drop_failed']),
-          lte(ephemeralDbLeases.expiresAt, new Date(nowIso)),
-        ),
-      )
+      .where(whereClause)
       .orderBy(ephemeralDbLeases.expiresAt)
       .limit(100);
     return rows.map(rowToDto);
@@ -266,10 +277,13 @@ export class DrizzleEphemeralDbStore implements EphemeralDbStore {
     return rows.length;
   }
 
-  async markDropping(id: string): Promise<EphemeralDbLeaseDto | null> {
+  async markDropping(id: string, nowIso?: string): Promise<EphemeralDbLeaseDto | null> {
     const [row] = await this.db
       .update(ephemeralDbLeases)
-      .set({ status: 'dropping' })
+      .set({
+        status: 'dropping',
+        lastUsedAt: nowIso ? new Date(nowIso) : new Date(),
+      })
       .where(eq(ephemeralDbLeases.id, id))
       .returning();
     return row ? rowToDto(row) : null;
@@ -366,20 +380,30 @@ export class InMemoryEphemeralDbStore implements EphemeralDbStore {
       .filter(
         (item) =>
           item.sessionId === sessionId &&
-          (item.status === 'active' || item.status === 'drop_failed'),
+          (item.status === 'active' ||
+            item.status === 'dropping' ||
+            item.status === 'drop_failed'),
       )
       .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
       .map((item) => structuredClone(item));
   }
 
-  async listExpiredForReap(nowIso: string): Promise<EphemeralDbLeaseDto[]> {
+  async listExpiredForReap(
+    nowIso: string,
+    staleDroppingBeforeIso?: string,
+  ): Promise<EphemeralDbLeaseDto[]> {
     const nowMs = Date.parse(nowIso);
+    const staleDroppingMs = staleDroppingBeforeIso ? Date.parse(staleDroppingBeforeIso) : null;
     return Array.from(this.items.values())
-      .filter(
-        (item) =>
-          (item.status === 'active' || item.status === 'drop_failed') &&
-          Date.parse(item.expiresAt) <= nowMs,
-      )
+      .filter((item) => {
+        if (item.status === 'active' || item.status === 'drop_failed') {
+          return Date.parse(item.expiresAt) <= nowMs;
+        }
+        if (item.status === 'dropping' && staleDroppingMs !== null) {
+          return Date.parse(item.lastUsedAt) <= staleDroppingMs;
+        }
+        return false;
+      })
       .sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt))
       .slice(0, 100)
       .map((item) => structuredClone(item));
@@ -448,10 +472,11 @@ export class InMemoryEphemeralDbStore implements EphemeralDbStore {
     return updated;
   }
 
-  async markDropping(id: string): Promise<EphemeralDbLeaseDto | null> {
+  async markDropping(id: string, nowIso?: string): Promise<EphemeralDbLeaseDto | null> {
     const existing = this.items.get(id);
     if (!existing) return null;
     existing.status = 'dropping';
+    existing.lastUsedAt = nowIso ?? new Date().toISOString();
     return structuredClone(existing);
   }
 

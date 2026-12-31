@@ -501,16 +501,11 @@ export class EphemeralDbService {
       });
 
       await driver.withDatabaseClient(dbName, async (dbClient) => {
+        // Under PG17 non-superuser CREATEROLE without createrole_self_grant,
+        // `ALTER DEFAULT PRIVILEGES FOR ROLE <roleName>` fails with permission denied.
+        // The scoped role already owns every object it creates (full privileges by default),
+        // so granting schema privileges here is both sufficient and PG17-safe.
         await dbClient.query(`GRANT ALL ON SCHEMA public TO ${escapePgIdent(roleName)}`);
-        await dbClient.query(
-          `ALTER DEFAULT PRIVILEGES FOR ROLE ${escapePgIdent(roleName)} IN SCHEMA public GRANT ALL ON TABLES TO ${escapePgIdent(roleName)}`,
-        );
-        await dbClient.query(
-          `ALTER DEFAULT PRIVILEGES FOR ROLE ${escapePgIdent(roleName)} IN SCHEMA public GRANT ALL ON SEQUENCES TO ${escapePgIdent(roleName)}`,
-        );
-        await dbClient.query(
-          `ALTER DEFAULT PRIVILEGES FOR ROLE ${escapePgIdent(roleName)} IN SCHEMA public GRANT ALL ON FUNCTIONS TO ${escapePgIdent(roleName)}`,
-        );
       });
     } catch (err) {
       // Best-effort rollback of partially created DB/role
@@ -663,7 +658,7 @@ export class EphemeralDbService {
       }
     }
 
-    await this.deps.store.markDropping(lease.id);
+    await this.deps.store.markDropping(lease.id, this.getNow().toISOString());
     try {
       await this.dropRawIdentifiers(lease.dbName, lease.roleName);
       const droppedAt = this.getNow().toISOString();
