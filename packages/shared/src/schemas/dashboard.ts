@@ -18,7 +18,7 @@ import {
   SecuritySummarySchema,
 } from './security.js';
 
-export const AnalyticsRangeSchema = z.enum(['7d', '30d', '90d']);
+export const AnalyticsRangeSchema = z.enum(['7d', '14d', '30d', '90d']);
 export type AnalyticsRange = z.infer<typeof AnalyticsRangeSchema>;
 
 export const AnalyticsPhaseBucketSchema = z.enum([

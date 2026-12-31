@@ -1,6 +1,7 @@
 import { isIP } from 'node:net';
 import type { MemoryDto } from '@agentmesh/shared';
 import {
+  AnalyticsRangeSchema,
   CreateCustomSkillSchema,
   CreateMcpServerInputSchema,
   MemoryCategorySchema,
@@ -11,6 +12,7 @@ import {
   type McpKeyScope,
 } from '@agentmesh/shared';
 import { z, ZodError } from 'zod';
+import type { DashboardService } from '../dashboard/dashboard-service.js';
 import type { MemoryStore } from '../memories/memory-store.js';
 import {
   CustomSkillConflictError,
@@ -105,6 +107,7 @@ export interface McpToolDeps {
   shipStore?: ShipRunStore;
   securityStore?: SecurityAuditStore;
   runnerDispatcher?: RunnerDispatcher;
+  dashboardService?: DashboardService;
   publicAppUrl?: string;
 }
 
@@ -614,6 +617,50 @@ const SessionCancelArgsSchema = z.object({
 });
 
 const McpServerIdArgsSchema = IdArgSchema;
+
+// ---------------------------------------------------------------------------
+// Dashboard analytics / overview MCP tools
+// ---------------------------------------------------------------------------
+
+/** Selectable analytics response sections (payload trimming for MCP callers). */
+const ANALYTICS_SECTIONS = [
+  'kpis',
+  'costTierByPhase',
+  'reliability',
+  'speedBottlenecks',
+  'shipQuality',
+  'modelMatrix',
+] as const;
+
+const DashboardAnalyticsArgsSchema = z.object({
+  range: AnalyticsRangeSchema.optional(),
+  projectId: z
+    .union([z.string().trim().min(1), z.literal(''), z.null()])
+    .optional()
+    .transform((v) => (v === '' || v === undefined || v === null ? undefined : v)),
+  sections: z
+    .array(z.enum(ANALYTICS_SECTIONS))
+    .min(1)
+    .max(ANALYTICS_SECTIONS.length)
+    .optional(),
+});
+
+const DashboardOverviewArgsSchema = z.object({
+  attentionLimit: z.number().int().min(1).max(50).optional(),
+  recentShipsLimit: z.number().int().min(1).max(50).optional(),
+});
+
+const DASHBOARD_ANALYTICS_CAVEATS = [
+  'retryShipRun resets ciFixAttempts and reviewFixAttempts to 0 on manual retry, so retried runs appear first-pass.',
+  "pr_review_fixing turns dispatch with phase 'ship', which maps to no analytics bucket and is excluded from modelMatrix.phases.",
+  "Post-merge ship idempotency errors ('No commits between main and ...') are tracked as a separate follow-up and can inflate shipQuality.failedCount and lower mergeRate.",
+  'No per-runner latency/throughput breakdown exists in v1; sessions.last_runner_id was added in 0040_runner_targeting.sql without backfill and usage_ledger.runner_id is null when turns execute without a runnerLease.',
+] as const;
+
+const DASHBOARD_OVERVIEW_CAVEATS = [
+  "Post-merge ship idempotency errors ('No commits between main and ...') are tracked as a separate follow-up and may appear in attentionQueue failed_ship items.",
+  'sessions.last_runner_id is null on pre-0040 sessions without backfill; overview runner metrics reflect currently connected runners only.',
+] as const;
 
 function parseArgs<T>(schema: z.ZodType<T>, args: Record<string, unknown>): T {
   try {
@@ -2152,6 +2199,161 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
       // invoked through a warm replica cache.
       ctx.deps.delegatedMcpClient?.invalidate(existing.id);
       return { deleted: true, id: existing.id };
+    },
+  },
+  // ---------------- dashboard analytics / overview ----------------
+  {
+    definition: {
+      name: 'dashboard_analytics',
+      description:
+        'Read-only server-side analytics snapshot (KPIs, cost-tier breakdown, provider reliability, model latency percentiles, ship quality) computed over the full usage ledger — use this instead of aggregating raw session_list results (capped at 200 sessions). Optional `sections` trims the payload; `dataQuality.runnerAttributionCoverage` reports how many turns carry runner attribution. Caveats: retryShipRun resets fix attempts (retried runs look first-pass); pr_review_fixing turns dispatch with phase "ship" and are excluded from modelMatrix phases; post-merge ship idempotency errors can inflate shipQuality.failedCount; no per-runner latency/throughput breakdown in v1.',
+      scope: 'sessions:read',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          range: {
+            type: 'string',
+            enum: ['7d', '14d', '30d', '90d'],
+            default: '7d',
+          },
+          projectId: {
+            type: 'string',
+            description:
+              'Restrict analytics to one project. Project-scoped MCP keys must pass an allowlisted projectId.',
+          },
+          sections: {
+            type: 'array',
+            items: { type: 'string', enum: [...ANALYTICS_SECTIONS] },
+            minItems: 1,
+            description: 'Optional payload filter; defaults to all sections.',
+          },
+        },
+        additionalProperties: false,
+      },
+    },
+    async execute(rawArgs, ctx) {
+      const args = parseArgs(DashboardAnalyticsArgsSchema, rawArgs);
+      if (!ctx.deps.dashboardService) {
+        throw new McpToolError('internal_error', 'Dashboard service is not configured.');
+      }
+      // Fail closed for project-restricted keys: unscoped analytics would leak
+      // cross-project aggregates, and an off-allowlist projectId is rejected.
+      if (args.projectId) {
+        assertProjectAllowed(ctx.key, args.projectId);
+      } else if (ctx.key.allowedProjectIds !== null) {
+        throw new McpToolError(
+          'forbidden',
+          'Project-scoped MCP keys must specify an allowlisted projectId for dashboard_analytics.',
+        );
+      }
+      const { analytics, runnerAttributionCoverage } =
+        await ctx.deps.dashboardService.getAnalyticsSnapshot({
+          range: args.range ?? '7d',
+          projectId: args.projectId,
+        });
+      const requestedSections = args.sections
+        ? Array.from(new Set(args.sections))
+        : [...ANALYTICS_SECTIONS];
+      const sectionData: Record<string, unknown> = {};
+      if (requestedSections.includes('kpis')) sectionData['kpis'] = analytics.kpis;
+      if (requestedSections.includes('costTierByPhase')) {
+        sectionData['costTierByPhase'] = analytics.costTierByPhase;
+      }
+      if (requestedSections.includes('reliability')) {
+        sectionData['reliability'] = analytics.reliability;
+      }
+      if (requestedSections.includes('speedBottlenecks')) {
+        sectionData['speedBottlenecks'] = analytics.speedBottlenecks;
+      }
+      if (requestedSections.includes('shipQuality')) {
+        sectionData['shipQuality'] = analytics.shipQuality;
+      }
+      if (requestedSections.includes('modelMatrix')) {
+        sectionData['modelMatrix'] = analytics.modelMatrix;
+      }
+      return {
+        range: analytics.range,
+        projectId: analytics.projectId,
+        since: analytics.since,
+        until: analytics.until,
+        generatedAt: analytics.generatedAt,
+        ...sectionData,
+        dataQuality: { runnerAttributionCoverage },
+        caveats: [...DASHBOARD_ANALYTICS_CAVEATS],
+      };
+    },
+  },
+  {
+    definition: {
+      name: 'dashboard_overview',
+      description:
+        'Read-only live operational snapshot: KPIs, 7d pulse, attention queue, active sessions, ready-to-ship sessions, runners & providers, per-project security summaries, and recent merged ships. Fail-closed for project-scoped MCP keys (the overview is global data). Security findings are included only when the calling key also carries projects:read; otherwise finding KPIs are null (not zero) and securityByProject is empty. Caveats: post-merge ship idempotency errors may appear as failed_ship attention items; sessions.last_runner_id is null on pre-0040 sessions without backfill and overview runner metrics reflect currently connected runners only.',
+      scope: 'sessions:read',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          attentionLimit: {
+            type: 'integer',
+            minimum: 1,
+            maximum: 50,
+            default: 25,
+            description: 'Max security_finding rows in the attention queue.',
+          },
+          recentShipsLimit: {
+            type: 'integer',
+            minimum: 1,
+            maximum: 50,
+            default: 10,
+            description: 'Max recent merged ships returned.',
+          },
+        },
+        additionalProperties: false,
+      },
+    },
+    async execute(rawArgs, ctx) {
+      const args = parseArgs(DashboardOverviewArgsSchema, rawArgs);
+      if (!ctx.deps.dashboardService) {
+        throw new McpToolError('internal_error', 'Dashboard service is not configured.');
+      }
+      if (ctx.key.allowedProjectIds !== null) {
+        throw new McpToolError(
+          'forbidden',
+          'Project-scoped MCP keys cannot access global dashboard_overview data.',
+        );
+      }
+      const overview = await ctx.deps.dashboardService.getOverview(undefined, {
+        maxAttentionFindings: args.attentionLimit ?? 25,
+        maxRecentShips: args.recentShipsLimit ?? 10,
+      });
+      const securityIncluded = ctx.key.scopes.includes('projects:read');
+      if (securityIncluded) {
+        return {
+          ...overview,
+          securityIncluded: true,
+          caveats: [...DASHBOARD_OVERVIEW_CAVEATS],
+        };
+      }
+      // Redact security data for sessions:read-only keys: null (not zero) KPI
+      // counts so callers never mistake redaction for "no vulnerabilities".
+      const attentionQueue = overview.attentionQueue.filter(
+        (item) => item.kind !== 'security_finding',
+      );
+      return {
+        ...overview,
+        kpis: {
+          ...overview.kpis,
+          openFindings: null,
+          openFindingsTotal: null,
+          criticalFindings: null,
+          highFindings: null,
+        },
+        attentionQueue,
+        attentionQueueTotal: attentionQueue.length,
+        attentionQueueTruncated: false,
+        securityByProject: [],
+        securityIncluded: false,
+        caveats: [...DASHBOARD_OVERVIEW_CAVEATS],
+      };
     },
   },
 ];

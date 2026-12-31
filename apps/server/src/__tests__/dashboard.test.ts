@@ -324,6 +324,173 @@ describe('DashboardService', () => {
     expect(analytics.modelMatrix).toHaveLength(3);
   });
 
+  it('supports the 14d analytics range window alongside 7d/30d', async () => {
+    const f = await createFixture();
+    const now = new Date('2026-12-27T19:00:00.000Z');
+    const prov = await f.providerStore.create({
+      id: 'prov-14d',
+      name: 'Prov 14d',
+      kind: 'cli',
+      harnessType: 'copilot',
+      modelId: 'gpt-5',
+    });
+    // 20 days old: outside a 14d window but inside 30d.
+    await f.usageStore.record({
+      providerId: prov.id,
+      modelId: 'gpt-5',
+      phase: 'implement',
+      outcome: 'success',
+      createdAt: new Date(now.getTime() - 20 * 24 * 60 * 60 * 1000),
+    });
+    // 5 days old: inside every window.
+    await f.usageStore.record({
+      providerId: prov.id,
+      modelId: 'gpt-5',
+      phase: 'implement',
+      outcome: 'success',
+      createdAt: new Date(now.getTime() - 5 * 24 * 60 * 60 * 1000),
+    });
+
+    const analytics14 = await f.service.getAnalytics({ range: '14d' }, now);
+    expect(analytics14.range).toBe('14d');
+    expect(Date.parse(analytics14.since)).toBe(now.getTime() - 14 * 24 * 60 * 60 * 1000);
+    expect(analytics14.kpis.totalTurns).toBe(1);
+
+    const analytics30 = await f.service.getAnalytics({ range: '30d' }, now);
+    expect(analytics30.kpis.totalTurns).toBe(2);
+  });
+
+  it('honors custom overview limits while defaults stay 25 findings / 10 ships', async () => {
+    const f = await createFixture();
+    const now = new Date('2026-12-27T19:00:00.000Z');
+    const project = await f.projectStore.create({ name: 'Limit Co' });
+
+    const scan = await f.securityStore.createScan({
+      projectId: project.id,
+      triggerType: 'manual',
+      status: 'completed',
+    });
+    await f.securityStore.upsertParsedFindings({
+      projectId: project.id,
+      repoId: null,
+      scanId: scan.id,
+      findings: Array.from({ length: 26 }, (_, i) => ({
+        fingerprint: `fp-${i}`,
+        category: 'vuln' as const,
+        severity: 'high' as const,
+        ruleId: `CVE-${i}`,
+        title: `High finding ${i}`,
+        description: null,
+        filePath: 'package.json',
+        startLine: i + 1,
+        packageName: 'pkg',
+        installedVer: '1.0.0',
+        fixedVer: '1.0.1',
+        redactedSnippet: null,
+      })),
+    });
+
+    // 12 merged ship runs (newest first).
+    for (let i = 0; i < 12; i++) {
+      const session = await f.sessionStore.create({
+        projectId: project.id,
+        title: `Ship ${i}`,
+        mode: 'autopilot',
+        phase: 'ship',
+        status: 'idle',
+      });
+      const run = await f.shipStore.create({
+        sessionId: session.id,
+        branchName: `agentmesh/ship-${i}`,
+        status: 'completed',
+      });
+      await f.shipStore.update(run.id, { mergedAt: new Date(now.getTime() - i * 60_000) });
+    }
+
+    const capped = await f.service.getOverview(now, {
+      maxAttentionFindings: 2,
+      maxRecentShips: 2,
+    });
+    expect(
+      capped.attentionQueue.filter((item) => item.kind === 'security_finding'),
+    ).toHaveLength(2);
+    expect(capped.recentShips).toHaveLength(2);
+    // Queue totals still reflect the uncapped finding count.
+    expect(capped.attentionQueueTotal).toBe(26);
+
+    const defaults = await f.service.getOverview(now);
+    expect(
+      defaults.attentionQueue.filter((item) => item.kind === 'security_finding'),
+    ).toHaveLength(25);
+    expect(defaults.recentShips).toHaveLength(10);
+  });
+
+  it('reports runnerAttributionCoverage in getAnalyticsSnapshot without changing getAnalytics output', async () => {
+    const f = await createFixture();
+    const now = new Date('2026-12-27T19:00:00.000Z');
+    const prov = await f.providerStore.create({
+      id: 'prov-runner',
+      name: 'Prov Runner',
+      kind: 'cli',
+      harnessType: 'copilot',
+      modelId: 'gpt-5',
+    });
+    // In-window: 1 attributed, 1 whitespace-runnerId (counts as null), 1 null.
+    await f.usageStore.record({
+      providerId: prov.id,
+      modelId: 'gpt-5',
+      phase: 'implement',
+      outcome: 'success',
+      runnerId: 'runner-1',
+      createdAt: new Date(now.getTime() - 60_000),
+    });
+    await f.usageStore.record({
+      providerId: prov.id,
+      modelId: 'gpt-5',
+      phase: 'implement',
+      outcome: 'success',
+      runnerId: '   ',
+      createdAt: new Date(now.getTime() - 120_000),
+    });
+    await f.usageStore.record({
+      providerId: prov.id,
+      modelId: 'gpt-5',
+      phase: 'implement',
+      outcome: 'success',
+      createdAt: new Date(now.getTime() - 180_000),
+    });
+    // Cancelled turn is excluded from the analytics window slice.
+    await f.usageStore.record({
+      providerId: prov.id,
+      modelId: 'gpt-5',
+      phase: 'implement',
+      outcome: 'cancelled',
+      runnerId: 'runner-1',
+      createdAt: new Date(now.getTime() - 240_000),
+    });
+    // Out-of-window turn.
+    await f.usageStore.record({
+      providerId: prov.id,
+      modelId: 'gpt-5',
+      phase: 'implement',
+      outcome: 'success',
+      runnerId: 'runner-1',
+      createdAt: new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000),
+    });
+
+    const snapshot = await f.service.getAnalyticsSnapshot({ range: '7d' }, now);
+    expect(snapshot.runnerAttributionCoverage).toEqual({
+      totalTurns: 3,
+      attributedTurns: 1,
+      nullRunnerTurns: 2,
+      coveragePct: 33.3,
+    });
+
+    const plain = await f.service.getAnalytics({ range: '7d' }, now);
+    expect(plain).toEqual(snapshot.analytics);
+    expect(plain.kpis.totalTurns).toBe(3);
+  });
+
   it('computes first-pass review rate with exact counts and excludes skipped/unreviewed runs', async () => {
     const f = await createFixture();
     const pipeline = (overrides: Partial<ShipPipelineDetails> = {}): ShipPipelineDetails => ({

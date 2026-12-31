@@ -314,11 +314,14 @@ describe('inbound MCP endpoint (POST /mcp)', () => {
     ).map((t) => t.name);
     expect(roTools).toContain('memory_search');
     expect(roTools).toContain('mcp_server_list');
+    expect(roTools).toContain('dashboard_analytics');
+    expect(roTools).toContain('dashboard_overview');
     expect(roTools).not.toContain('memory_save');
     expect(roTools).not.toContain('session_create');
     // +session_summary, repo_list_files, repo_read_file, artifact_list,
-    // artifact_get, security_finding_list (all projects:read/sessions:read).
-    expect(roTools).toHaveLength(16);
+    // artifact_get, security_finding_list (all projects:read/sessions:read),
+    // +dashboard_analytics, dashboard_overview (sessions:read).
+    expect(roTools).toHaveLength(18);
 
     const agent = await app.inject({
       method: 'POST',
@@ -331,11 +334,13 @@ describe('inbound MCP endpoint (POST /mcp)', () => {
     ).map((t) => t.name);
     expect(agentTools).toContain('memory_save');
     expect(agentTools).toContain('session_send_message');
+    expect(agentTools).toContain('dashboard_analytics');
+    expect(agentTools).toContain('dashboard_overview');
     expect(agentTools).not.toContain('skill_create');
     // +6 read-scope tools +memory_upsert (memories:write); no sessions:plan tools.
     expect(agentTools).not.toContain('session_create_grill');
     expect(agentTools).not.toContain('artifact_create');
-    expect(agentTools).toHaveLength(23);
+    expect(agentTools).toHaveLength(25);
 
     const full = await app.inject({
       method: 'POST',
@@ -344,8 +349,8 @@ describe('inbound MCP endpoint (POST /mcp)', () => {
       payload: { jsonrpc: '2.0', id: 1, method: 'tools/list' },
     });
     // Full preset holds every scope, including sessions:plan (session_create_grill,
-    // artifact_create) — 31 tools total.
-    expect(((full.json() as JsonRpcResponse).result?.tools ?? [])).toHaveLength(31);
+    // artifact_create) — 33 tools total.
+    expect(((full.json() as JsonRpcResponse).result?.tools ?? [])).toHaveLength(33);
 
     // Planner preset: sessions:plan tools are visible, sessions:write tools are not.
     const planner = await app.inject({
@@ -360,6 +365,8 @@ describe('inbound MCP endpoint (POST /mcp)', () => {
     expect(plannerTools).toContain('session_create_grill');
     expect(plannerTools).toContain('artifact_create');
     expect(plannerTools).toContain('memory_upsert');
+    expect(plannerTools).toContain('dashboard_analytics');
+    expect(plannerTools).toContain('dashboard_overview');
     expect(plannerTools).not.toContain('session_create');
     expect(plannerTools).not.toContain('session_send_message');
     expect(plannerTools).not.toContain('session_cancel');
@@ -924,6 +931,399 @@ describe('inbound MCP endpoint (POST /mcp)', () => {
     expect(f2.statusCode).toBe(401);
     expect(f3.statusCode).toBe(429);
     expect(verifyCalls).toBe(2);
+  });
+
+  // -------------------------------------------------------------------------
+  // Dashboard analytics / overview tools (read-only DashboardService wrappers)
+  // -------------------------------------------------------------------------
+
+  it('serves dashboard_analytics with default 7d range, explicit ranges, and validation errors', async () => {
+    const { app } = await setup();
+    const key = await createKey(app, 'Dash Analytics', ['sessions:read']);
+    const nowMs = Date.now();
+    const dayMs = 24 * 60 * 60 * 1000;
+    await app.ctx.usageStore.record({
+      providerId: 'prov-dash',
+      modelId: 'gpt-5',
+      phase: 'implement',
+      outcome: 'success',
+      createdAt: new Date(nowMs - 5 * dayMs),
+    });
+    await app.ctx.usageStore.record({
+      providerId: 'prov-dash',
+      modelId: 'gpt-5',
+      phase: 'implement',
+      outcome: 'success',
+      createdAt: new Date(nowMs - 20 * dayMs),
+    });
+
+    const def = await callTool(app, key, 'dashboard_analytics', {});
+    expect(def.isError).toBeFalsy();
+    expect(def.payload['range']).toBe('7d');
+    expect(def.payload['projectId']).toBeNull();
+    const defSpan = Date.parse(def.payload['until'] as string) - Date.parse(def.payload['since'] as string);
+    expect(defSpan).toBe(7 * dayMs);
+    expect((def.payload['kpis'] as { totalTurns: number }).totalTurns).toBe(1);
+
+    const r14 = await callTool(app, key, 'dashboard_analytics', { range: '14d' });
+    expect(r14.isError).toBeFalsy();
+    expect(r14.payload['range']).toBe('14d');
+    const r14Span = Date.parse(r14.payload['until'] as string) - Date.parse(r14.payload['since'] as string);
+    expect(r14Span).toBe(14 * dayMs);
+    expect((r14.payload['kpis'] as { totalTurns: number }).totalTurns).toBe(1);
+
+    const r30 = await callTool(app, key, 'dashboard_analytics', { range: '30d' });
+    expect(r30.payload['range']).toBe('30d');
+    expect((r30.payload['kpis'] as { totalTurns: number }).totalTurns).toBe(2);
+
+    const r90 = await callTool(app, key, 'dashboard_analytics', { range: '90d' });
+    expect(r90.payload['range']).toBe('90d');
+    expect((r90.payload['kpis'] as { totalTurns: number }).totalTurns).toBe(2);
+
+    const invalid = await callTool(app, key, 'dashboard_analytics', { range: '365d' });
+    expect(invalid.isError).toBe(true);
+    expect(invalid.payload['errorCode']).toBe('validation_error');
+  });
+
+  it('trims dashboard_analytics payload to requested sections with metadata, dataQuality, and caveats', async () => {
+    const { app } = await setup();
+    const key = await createKey(app, 'Dash Sections', ['sessions:read']);
+
+    const res = await callTool(app, key, 'dashboard_analytics', {
+      sections: ['kpis', 'shipQuality'],
+    });
+    expect(res.isError).toBeFalsy();
+    expect(res.payload['kpis']).toBeDefined();
+    expect(res.payload['shipQuality']).toBeDefined();
+    expect(res.payload['costTierByPhase']).toBeUndefined();
+    expect(res.payload['reliability']).toBeUndefined();
+    expect(res.payload['speedBottlenecks']).toBeUndefined();
+    expect(res.payload['modelMatrix']).toBeUndefined();
+    // Metadata + envelope are always present.
+    expect(res.payload['range']).toBe('7d');
+    expect(res.payload['projectId']).toBeNull();
+    expect(res.payload['since']).toBeDefined();
+    expect(res.payload['until']).toBeDefined();
+    expect(res.payload['generatedAt']).toBeDefined();
+    expect(res.payload['dataQuality']).toBeDefined();
+    expect(res.payload['caveats']).toHaveLength(4);
+
+    // Duplicated sections are deduplicated and still work.
+    const dup = await callTool(app, key, 'dashboard_analytics', {
+      sections: ['kpis', 'kpis'],
+    });
+    expect(dup.isError).toBeFalsy();
+    expect(dup.payload['kpis']).toBeDefined();
+    expect(dup.payload['shipQuality']).toBeUndefined();
+  });
+
+  it('reports runnerAttributionCoverage and caveats on dashboard_analytics', async () => {
+    const { app } = await setup();
+    const key = await createKey(app, 'Dash Coverage', ['sessions:read']);
+    const nowMs = Date.now();
+    await app.ctx.usageStore.record({
+      providerId: 'prov-dash',
+      modelId: 'gpt-5',
+      phase: 'implement',
+      outcome: 'success',
+      runnerId: 'runner-1',
+      createdAt: new Date(nowMs - 60_000),
+    });
+    await app.ctx.usageStore.record({
+      providerId: 'prov-dash',
+      modelId: 'gpt-5',
+      phase: 'implement',
+      outcome: 'success',
+      runnerId: '   ',
+      createdAt: new Date(nowMs - 120_000),
+    });
+    await app.ctx.usageStore.record({
+      providerId: 'prov-dash',
+      modelId: 'gpt-5',
+      phase: 'implement',
+      outcome: 'success',
+      createdAt: new Date(nowMs - 180_000),
+    });
+    // Cancelled turns are excluded from the coverage slice.
+    await app.ctx.usageStore.record({
+      providerId: 'prov-dash',
+      modelId: 'gpt-5',
+      phase: 'implement',
+      outcome: 'cancelled',
+      runnerId: 'runner-1',
+      createdAt: new Date(nowMs - 240_000),
+    });
+
+    const res = await callTool(app, key, 'dashboard_analytics', {});
+    expect(res.isError).toBeFalsy();
+    expect(res.payload['dataQuality']).toEqual({
+      runnerAttributionCoverage: {
+        totalTurns: 3,
+        attributedTurns: 1,
+        nullRunnerTurns: 2,
+        coveragePct: 33.3,
+      },
+    });
+    const caveats = res.payload['caveats'] as string[];
+    expect(caveats).toHaveLength(4);
+    expect(caveats.some((c) => c.includes('retryShipRun'))).toBe(true);
+    expect(caveats.some((c) => c.includes("pr_review_fixing"))).toBe(true);
+  });
+
+  it('scopes dashboard_analytics by projectId and fails closed for project-restricted keys', async () => {
+    const { app } = await setup();
+    const projA = await app.ctx.projectStore.create({ name: 'Proj A', slug: 'proj-a' });
+    const projB = await app.ctx.projectStore.create({ name: 'Proj B', slug: 'proj-b' });
+    const sessA = await app.ctx.sessionStore.create({
+      projectId: projA.id,
+      title: 'A session',
+      mode: 'autopilot',
+      phase: 'implement',
+      status: 'idle',
+    });
+    const sessB = await app.ctx.sessionStore.create({
+      projectId: projB.id,
+      title: 'B session',
+      mode: 'autopilot',
+      phase: 'implement',
+      status: 'idle',
+    });
+    await app.ctx.usageStore.record({
+      sessionId: sessA.id,
+      providerId: 'prov-dash',
+      modelId: 'gpt-5',
+      phase: 'implement',
+      outcome: 'success',
+    });
+    await app.ctx.usageStore.record({
+      sessionId: sessB.id,
+      providerId: 'prov-dash',
+      modelId: 'gpt-5',
+      phase: 'implement',
+      outcome: 'success',
+    });
+
+    const fullKey = await createKey(app, 'Dash Full', ['sessions:read']);
+    const scopedA = await callTool(app, fullKey, 'dashboard_analytics', { projectId: projA.id });
+    expect(scopedA.isError).toBeFalsy();
+    expect(scopedA.payload['projectId']).toBe(projA.id);
+    expect((scopedA.payload['kpis'] as { totalTurns: number }).totalTurns).toBe(1);
+
+    // Project-restricted keys fail closed.
+    const restricted = await createKey(app, 'Dash Restricted', ['sessions:read'], {
+      allowedProjectIds: [projA.id],
+    });
+    const noProject = await callTool(app, restricted, 'dashboard_analytics', {});
+    expect(noProject.isError).toBe(true);
+    expect(noProject.payload['errorCode']).toBe('forbidden');
+
+    const wrongProject = await callTool(app, restricted, 'dashboard_analytics', {
+      projectId: projB.id,
+    });
+    expect(wrongProject.isError).toBe(true);
+    expect(wrongProject.payload['errorCode']).toBe('forbidden');
+
+    const rightProject = await callTool(app, restricted, 'dashboard_analytics', {
+      projectId: projA.id,
+    });
+    expect(rightProject.isError).toBeFalsy();
+    expect((rightProject.payload['kpis'] as { totalTurns: number }).totalTurns).toBe(1);
+  });
+
+  it('applies dashboard_overview attention/recentShips limits with validation', async () => {
+    const { app } = await setup();
+    const key = await createKey(app, 'Dash Overview Limits', ['sessions:read', 'projects:read']);
+    const project = await app.ctx.projectStore.create({ name: 'Limits Co', slug: 'limits-co' });
+    const scan = await app.ctx.securityStore.createScan({
+      projectId: project.id,
+      triggerType: 'manual',
+      status: 'completed',
+    });
+    await app.ctx.securityStore.upsertParsedFindings({
+      projectId: project.id,
+      repoId: null,
+      scanId: scan.id,
+      findings: Array.from({ length: 30 }, (_, i) => ({
+        fingerprint: `fp-${i}`,
+        category: 'vuln' as const,
+        severity: (i % 2 === 0 ? 'critical' : 'high') as 'critical' | 'high',
+        ruleId: `CVE-${i}`,
+        title: `Finding ${i}`,
+        description: null,
+        filePath: 'package.json',
+        startLine: i + 1,
+        packageName: 'pkg',
+        installedVer: '1.0.0',
+        fixedVer: '1.0.1',
+        redactedSnippet: null,
+      })),
+    });
+    for (let i = 0; i < 15; i++) {
+      const session = await app.ctx.sessionStore.create({
+        projectId: project.id,
+        title: `Ship ${i}`,
+        mode: 'autopilot',
+        phase: 'ship',
+        status: 'idle',
+      });
+      const run = await app.ctx.shipStore.create({
+        sessionId: session.id,
+        branchName: `agentmesh/ship-${i}`,
+        status: 'completed',
+      });
+      await app.ctx.shipStore.update(run.id, { mergedAt: new Date(Date.now() - i * 60_000) });
+    }
+
+    const def = await callTool(app, key, 'dashboard_overview', {});
+    expect(def.isError).toBeFalsy();
+    expect(
+      (def.payload['attentionQueue'] as Array<{ kind: string }>).filter(
+        (item) => item.kind === 'security_finding',
+      ),
+    ).toHaveLength(25);
+    expect(def.payload['recentShips']).toHaveLength(10);
+    expect(def.payload['securityIncluded']).toBe(true);
+
+    const custom = await callTool(app, key, 'dashboard_overview', {
+      attentionLimit: 30,
+      recentShipsLimit: 15,
+    });
+    expect(
+      (custom.payload['attentionQueue'] as Array<{ kind: string }>).filter(
+        (item) => item.kind === 'security_finding',
+      ),
+    ).toHaveLength(30);
+    expect(custom.payload['recentShips']).toHaveLength(15);
+
+    const badShips = await callTool(app, key, 'dashboard_overview', { recentShipsLimit: 51 });
+    expect(badShips.isError).toBe(true);
+    expect(badShips.payload['errorCode']).toBe('validation_error');
+    const badAttention = await callTool(app, key, 'dashboard_overview', { attentionLimit: 0 });
+    expect(badAttention.isError).toBe(true);
+    expect(badAttention.payload['errorCode']).toBe('validation_error');
+  });
+
+  it('redacts security data on dashboard_overview unless the key carries projects:read', async () => {
+    const { app } = await setup();
+    const project = await app.ctx.projectStore.create({ name: 'Sec Co', slug: 'sec-co' });
+    const scan = await app.ctx.securityStore.createScan({
+      projectId: project.id,
+      triggerType: 'manual',
+      status: 'completed',
+    });
+    await app.ctx.securityStore.upsertParsedFindings({
+      projectId: project.id,
+      repoId: null,
+      scanId: scan.id,
+      findings: [
+        {
+          fingerprint: 'fp-crit-1',
+          category: 'vuln',
+          severity: 'critical',
+          ruleId: 'CVE-1',
+          title: 'Critical vuln',
+          description: null,
+          filePath: 'package.json',
+          startLine: 1,
+          packageName: 'pkg',
+          installedVer: '1.0.0',
+          fixedVer: '1.0.1',
+          redactedSnippet: null,
+        },
+      ],
+    });
+
+    // sessions:read only -> redacted.
+    const sessionKey = await createKey(app, 'Dash NoProjects', ['sessions:read']);
+    const redacted = await callTool(app, sessionKey, 'dashboard_overview', {});
+    expect(redacted.isError).toBeFalsy();
+    expect(redacted.payload['securityIncluded']).toBe(false);
+    expect(redacted.payload['securityByProject']).toEqual([]);
+    expect(
+      (redacted.payload['attentionQueue'] as Array<{ kind: string }>).some(
+        (item) => item.kind === 'security_finding',
+      ),
+    ).toBe(false);
+    const redactedKpis = redacted.payload['kpis'] as Record<string, unknown>;
+    expect(redactedKpis['openFindings']).toBeNull();
+    expect(redactedKpis['openFindingsTotal']).toBeNull();
+    expect(redactedKpis['criticalFindings']).toBeNull();
+    expect(redactedKpis['highFindings']).toBeNull();
+    expect(redacted.payload['caveats']).toHaveLength(2);
+
+    // sessions:read + projects:read -> full security data.
+    const projectKey = await createKey(app, 'Dash WithProjects', ['sessions:read', 'projects:read']);
+    const full = await callTool(app, projectKey, 'dashboard_overview', {});
+    expect(full.isError).toBeFalsy();
+    expect(full.payload['securityIncluded']).toBe(true);
+    expect(full.payload['securityByProject']).not.toEqual([]);
+    expect(
+      (full.payload['attentionQueue'] as Array<{ kind: string }>).some(
+        (item) => item.kind === 'security_finding',
+      ),
+    ).toBe(true);
+    const fullKpis = full.payload['kpis'] as Record<string, unknown>;
+    expect(fullKpis['openFindings']).not.toBeNull();
+    expect(fullKpis['criticalFindings']).toBe(1);
+  });
+
+  it('fails closed for project-restricted keys and missing scopes on dashboard tools', async () => {
+    const { app } = await setup();
+    const projA = await app.ctx.projectStore.create({ name: 'Proj A', slug: 'proj-a' });
+
+    const restricted = await createKey(app, 'Dash Restricted Overview', ['sessions:read'], {
+      allowedProjectIds: [projA.id],
+    });
+    const overviewDenied = await callTool(app, restricted, 'dashboard_overview', {});
+    expect(overviewDenied.isError).toBe(true);
+    expect(overviewDenied.payload['errorCode']).toBe('forbidden');
+
+    // A key without sessions:read cannot see or call the dashboard tools.
+    const noScope = await createKey(app, 'Dash NoScope', ['memories:read']);
+    const listRes = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { authorization: `Bearer ${noScope}`, 'content-type': 'application/json' },
+      payload: { jsonrpc: '2.0', id: 1, method: 'tools/list' },
+    });
+    const toolNames = (
+      (listRes.json() as JsonRpcResponse).result?.tools ?? []
+    ).map((t) => t.name);
+    expect(toolNames).not.toContain('dashboard_analytics');
+    expect(toolNames).not.toContain('dashboard_overview');
+
+    const deniedAnalytics = await callTool(app, noScope, 'dashboard_analytics', {});
+    expect(deniedAnalytics.isError).toBe(true);
+    expect(deniedAnalytics.payload['errorCode']).toBe('forbidden');
+    const deniedOverview = await callTool(app, noScope, 'dashboard_overview', {});
+    expect(deniedOverview.isError).toBe(true);
+    expect(deniedOverview.payload['errorCode']).toBe('forbidden');
+  });
+
+  it('exposes and serves dashboard tools under the readOnly MCP policy', async () => {
+    const config = createTestConfig({ MCP_READ_ONLY: 'true' });
+    const roApp = await buildApp({ config });
+    apps.push(roApp);
+    const key = await createKey(roApp, 'RO Dash', [...MCP_KEY_PRESET_SCOPES.read_only]);
+
+    const listRes = await roApp.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+      payload: { jsonrpc: '2.0', id: 1, method: 'tools/list' },
+    });
+    const toolNames = (
+      (listRes.json() as JsonRpcResponse).result?.tools ?? []
+    ).map((t) => t.name);
+    expect(toolNames).toContain('dashboard_analytics');
+    expect(toolNames).toContain('dashboard_overview');
+
+    const analytics = await callTool(roApp, key, 'dashboard_analytics', { range: '14d' });
+    expect(analytics.isError).toBeFalsy();
+    expect(analytics.payload['range']).toBe('14d');
+    const overview = await callTool(roApp, key, 'dashboard_overview', {});
+    expect(overview.isError).toBeFalsy();
+    expect(overview.payload['securityIncluded']).toBe(true);
   });
 });
 
