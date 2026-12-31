@@ -412,6 +412,16 @@ describe('DashboardService', () => {
     expect(analytics.shipQuality.firstPassCiRate).toBe(80);
     expect(analytics.shipQuality.firstPassCiPassed).toBe(4);
     expect(analytics.shipQuality.firstPassCiTotal).toBe(5);
+    // Fix-attempt / pass averages divide ONLY by evaluated runs (5 CI-evaluated,
+    // 4 reviewed) — never by all 7 window ship runs. Run 4 carries the only
+    // 2 CI fixes; run 3 the only review fix.
+    expect(analytics.shipQuality.avgCiFixAttempts).toBe(0.4); // 2 / 5
+    expect(analytics.shipQuality.avgCiPasses).toBe(1.4); // (5 + 2) / 5
+    expect(analytics.shipQuality.avgReviewFixAttempts).toBe(0.25); // 1 / 4
+    expect(analytics.shipQuality.avgReviewPasses).toBe(1.25); // (4 + 1) / 4
+    // KPI cards mirror shipQuality
+    expect(analytics.kpis.avgCiPasses).toBe(analytics.shipQuality.avgCiPasses);
+    expect(analytics.kpis.avgReviewPasses).toBe(analytics.shipQuality.avgReviewPasses);
   });
 
   it('returns null first-pass review rate when no PR reviews are evaluated', async () => {
@@ -432,11 +442,17 @@ describe('DashboardService', () => {
 
     expect(analytics.kpis.firstPassReviewRate).toBeNull();
     expect(analytics.kpis.firstPassCiRate).toBeNull();
+    expect(analytics.kpis.avgCiPasses).toBeNull();
+    expect(analytics.kpis.avgReviewPasses).toBeNull();
     expect(analytics.shipQuality.firstPassReviewRate).toBeNull();
     expect(analytics.shipQuality.firstPassReviewPassed).toBe(0);
     expect(analytics.shipQuality.firstPassReviewTotal).toBe(0);
     expect(analytics.shipQuality.firstPassCiPassed).toBe(0);
     expect(analytics.shipQuality.firstPassCiTotal).toBe(0);
+    expect(analytics.shipQuality.avgCiFixAttempts).toBeNull();
+    expect(analytics.shipQuality.avgCiPasses).toBeNull();
+    expect(analytics.shipQuality.avgReviewFixAttempts).toBeNull();
+    expect(analytics.shipQuality.avgReviewPasses).toBeNull();
   });
 
   it('exposes exact successTurns and failoverOutTurns counts in the model matrix', async () => {
@@ -474,6 +490,8 @@ describe('DashboardService', () => {
     const row = analytics.modelMatrix.find((r) => r.providerId === provider.id)!;
 
     expect(row.totalTurns).toBe(2);
+    expect(row.successTurns).toBe(1);
+    expect(row.successRate).toBe(50);
     expect(row.phases.implement).toMatchObject({
       turns: 2,
       successRate: 50,
@@ -483,6 +501,254 @@ describe('DashboardService', () => {
     expect(row.failoverOutTurns).toBe(1);
     // Empty phases carry zero counts
     expect(row.phases.grill_plan).toMatchObject({ turns: 0, successTurns: 0 });
+    // A model with turns but no attributed PRs surfaces zeroed/null ship quality
+    expect(row.shipQuality).toEqual({
+      attributedPrs: 0,
+      mergedPrs: 0,
+      mixedPrs: 0,
+      ciEvaluated: 0,
+      firstPassCiPassed: 0,
+      firstPassCiRate: null,
+      avgCiPasses: null,
+      avgCiFixAttempts: null,
+      reviewEvaluated: 0,
+      firstPassReviewPassed: 0,
+      firstPassReviewRate: null,
+      avgReviewPasses: null,
+      avgReviewFixAttempts: null,
+    });
+  });
+
+  it('attributes ship runs to the primary implement model and surfaces per-model ship quality', async () => {
+    const f = await createFixture();
+    const t0 = new Date();
+    const dayMs = 24 * 60 * 60 * 1000;
+    const hourMs = 60 * 60 * 1000;
+    const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+    const provA = await f.providerStore.create({
+      id: 'attr-a', name: 'Attr A', kind: 'strata', harnessType: 'codex', modelId: 'model-a',
+    });
+    const provB = await f.providerStore.create({
+      id: 'attr-b', name: 'Attr B', kind: 'openrouter', harnessType: 'claude', modelId: 'model-b',
+    });
+    const provC = await f.providerStore.create({
+      id: 'attr-c', name: 'Attr C', kind: 'cli', harnessType: 'copilot', modelId: 'model-c',
+    });
+    const provD = await f.providerStore.create({
+      id: 'attr-d', name: 'Attr D', kind: 'strata', harnessType: 'codex', modelId: 'model-d',
+    });
+    const provE = await f.providerStore.create({
+      id: 'attr-e', name: 'Attr E', kind: 'strata', harnessType: 'codex', modelId: 'model-e',
+    });
+
+    const addSession = (title: string) =>
+      f.sessionStore.create({ title, mode: 'autopilot', phase: 'ship', status: 'idle' });
+
+    // s1 — mixed implement turns: provB burned the most tokens → primary model,
+    // and the PR counts as mixed-model.
+    const s1 = await addSession('Mixed PR');
+    await f.usageStore.record({
+      sessionId: s1.id, providerId: provA.id, modelId: 'model-a', phase: 'implement',
+      inputTokens: 100, outputTokens: 50, outcome: 'success',
+      createdAt: new Date(t0.getTime() - 5 * dayMs),
+    });
+    await f.usageStore.record({
+      sessionId: s1.id, providerId: provA.id, modelId: 'model-a', phase: 'implement',
+      inputTokens: 100, outputTokens: 50, outcome: 'success',
+      createdAt: new Date(t0.getTime() - 5 * dayMs + 30 * 60 * 1000),
+    });
+    await f.usageStore.record({
+      sessionId: s1.id, providerId: provB.id, modelId: 'model-b', phase: 'implement',
+      inputTokens: 900, outputTokens: 100, outcome: 'success',
+      createdAt: new Date(t0.getTime() - 5 * dayMs + hourMs),
+    });
+    await f.shipStore.create({
+      sessionId: s1.id, branchName: 'agentmesh/mixed', status: 'completed', ciStatus: 'passing',
+    });
+
+    // s2 — cancelled implement turns never win attribution despite huge tokens.
+    const s2 = await addSession('Cancelled turn PR');
+    await f.usageStore.record({
+      sessionId: s2.id, providerId: provA.id, modelId: 'model-a', phase: 'implement',
+      inputTokens: 500, outputTokens: 250, outcome: 'success',
+      createdAt: new Date(t0.getTime() - 4 * dayMs),
+    });
+    await f.usageStore.record({
+      sessionId: s2.id, providerId: provB.id, modelId: 'model-b', phase: 'implement',
+      inputTokens: 9999, outputTokens: 0, outcome: 'cancelled',
+      createdAt: new Date(t0.getTime() - 4 * dayMs + hourMs),
+    });
+    await f.shipStore.create({
+      sessionId: s2.id, branchName: 'agentmesh/single', status: 'completed',
+      ciStatus: 'failing', ciFixAttempts: 2,
+    });
+
+    // s3 — two PRs in one session: each run attributes to the implement turns
+    // created after the previous run boundary (slice preference).
+    const s3 = await addSession('Two PR session');
+    await f.usageStore.record({
+      sessionId: s3.id, providerId: provA.id, modelId: 'model-a', phase: 'implement',
+      inputTokens: 100, outputTokens: 0, outcome: 'success',
+      createdAt: new Date(t0.getTime() - 3 * dayMs),
+    });
+    await f.shipStore.create({
+      sessionId: s3.id, branchName: 'agentmesh/pr-1', status: 'completed', ciStatus: 'passing',
+    });
+    await sleep(5);
+    await f.usageStore.record({
+      sessionId: s3.id, providerId: provB.id, modelId: 'model-b', phase: 'implement',
+      inputTokens: 200, outputTokens: 0, outcome: 'success',
+    });
+    await sleep(5);
+    await f.shipStore.create({
+      sessionId: s3.id, branchName: 'agentmesh/pr-2', status: 'completed', ciStatus: 'passing',
+    });
+
+    // s4 — no implement turns: falls back to the latest non-review turn
+    // (the second grill turn; pr_review turns are never used for attribution).
+    const s4 = await addSession('Fallback PR');
+    await f.usageStore.record({
+      sessionId: s4.id, providerId: provC.id, modelId: 'model-c', phase: 'grill_me',
+      inputTokens: 10, outputTokens: 5, outcome: 'success',
+      createdAt: new Date(t0.getTime() - 2 * dayMs),
+    });
+    await f.usageStore.record({
+      sessionId: s4.id, providerId: provC.id, modelId: 'model-c', phase: 'grill_me',
+      inputTokens: 10, outputTokens: 5, outcome: 'error', failureReason: 'crash',
+      createdAt: new Date(t0.getTime() - 2 * dayMs + hourMs),
+    });
+    await f.usageStore.record({
+      sessionId: s4.id, providerId: provD.id, modelId: 'model-d', phase: 'pr_review',
+      inputTokens: 5, outputTokens: 5, outcome: 'success',
+      createdAt: new Date(t0.getTime() - 2 * dayMs + 2 * hourMs),
+    });
+    await f.shipStore.create({
+      sessionId: s4.id, branchName: 'agentmesh/fallback', status: 'completed',
+      ciStatus: 'passing', reviewFixAttempts: 1,
+      pipelineDetails: {
+        prChecks: [],
+        releaseWorkflowStatus: 'none',
+        releasePublished: false,
+        releaseDraft: false,
+        reviewVerdict: 'approve',
+      },
+    });
+
+    // s5 — only a pr_review turn recorded on the parent session → unattributed
+    // (the run stays in global totals but no per-model row claims it).
+    const s5 = await addSession('Reviewer-only PR');
+    await f.usageStore.record({
+      sessionId: s5.id, providerId: provD.id, modelId: 'model-d', phase: 'pr_review',
+      inputTokens: 5, outputTokens: 5, outcome: 'success',
+      createdAt: new Date(t0.getTime() - dayMs),
+    });
+    await f.shipStore.create({
+      sessionId: s5.id, branchName: 'agentmesh/reviewer-only', status: 'completed',
+      ciStatus: 'passing',
+    });
+
+    // s6 — ship-only model: the implement turn predates the 7d window, so the
+    // model appears with zero turns but real PR quality.
+    const s6 = await addSession('Pre-window PR');
+    await f.usageStore.record({
+      sessionId: s6.id, providerId: provE.id, modelId: 'model-e', phase: 'implement',
+      inputTokens: 300, outputTokens: 100, outcome: 'success',
+      createdAt: new Date(t0.getTime() - 10 * dayMs),
+    });
+    await f.shipStore.create({
+      sessionId: s6.id, branchName: 'agentmesh/pre-window', status: 'completed',
+      ciStatus: 'passing',
+    });
+
+    const analytics = await f.service.getAnalytics({ range: '7d' }, new Date());
+
+    // Global totals keep unattributed runs (s5) even though no model claims them:
+    // 7 runs, 7 CI-evaluated, 6 first-pass (run 2 needed 2 fixes) → 1.29 passes.
+    expect(analytics.shipQuality.totalShipRuns).toBe(7);
+    expect(analytics.shipQuality.avgCiPasses).toBe(1.29);
+    expect(analytics.shipQuality.avgCiFixAttempts).toBe(0.29);
+
+    expect(analytics.modelMatrix.map((r) => r.providerId)).toEqual([
+      'attr-a', // 4 turns, 2 attributed PRs
+      'attr-b', // 2 turns, 2 attributed PRs (1 mixed)
+      'attr-c', // 2 turns, 1 attributed PR
+      'attr-d', // 2 turns, 0 attributed PRs
+      'attr-e', // 0 turns, 1 attributed PR (implement predated the window)
+    ]);
+
+    const rowA = analytics.modelMatrix.find((r) => r.providerId === 'attr-a')!;
+    expect(rowA.totalTurns).toBe(4);
+    expect(rowA.successTurns).toBe(4);
+    expect(rowA.successRate).toBe(100);
+    expect(rowA.shipQuality).toMatchObject({
+      attributedPrs: 2,
+      mergedPrs: 0,
+      mixedPrs: 0,
+      ciEvaluated: 2,
+      firstPassCiPassed: 1,
+      firstPassCiRate: 50,
+      avgCiPasses: 2,
+      avgCiFixAttempts: 1,
+      reviewEvaluated: 0,
+      firstPassReviewRate: null,
+      avgReviewPasses: null,
+    });
+
+    const rowB = analytics.modelMatrix.find((r) => r.providerId === 'attr-b')!;
+    expect(rowB.shipQuality).toMatchObject({
+      attributedPrs: 2,
+      mixedPrs: 1,
+      ciEvaluated: 2,
+      firstPassCiPassed: 2,
+      firstPassCiRate: 100,
+      avgCiPasses: 1,
+    });
+    // The cancelled s2 turn never counts toward turns or attribution.
+    expect(rowB.totalTurns).toBe(2);
+    expect(rowB.successRate).toBe(100);
+
+    const rowC = analytics.modelMatrix.find((r) => r.providerId === 'attr-c')!;
+    expect(rowC.shipQuality).toMatchObject({
+      attributedPrs: 1,
+      ciEvaluated: 1,
+      firstPassCiRate: 100,
+      avgCiPasses: 1,
+      reviewEvaluated: 1,
+      firstPassReviewPassed: 0,
+      firstPassReviewRate: 0,
+      avgReviewPasses: 2,
+      avgReviewFixAttempts: 1,
+    });
+    // Fallback attribution picked the latest non-review turn (the errored one).
+    expect(rowC.totalTurns).toBe(2);
+    expect(rowC.successTurns).toBe(1);
+    expect(rowC.successRate).toBe(50);
+
+    const rowD = analytics.modelMatrix.find((r) => r.providerId === 'attr-d')!;
+    expect(rowD.shipQuality.attributedPrs).toBe(0);
+    expect(rowD.shipQuality.firstPassCiRate).toBeNull();
+    expect(rowD.shipQuality.avgCiPasses).toBeNull();
+    expect(rowD.totalTurns).toBe(2);
+
+    // Ship-only model: PR quality is shown, turn metrics render as null.
+    const rowE = analytics.modelMatrix.find((r) => r.providerId === 'attr-e')!;
+    expect(rowE.totalTurns).toBe(0);
+    expect(rowE.successTurns).toBe(0);
+    expect(rowE.successRate).toBeNull();
+    expect(rowE.fallbackOutPct).toBeNull();
+    expect(rowE.medianTurnMs).toBeNull();
+    expect(rowE.shipQuality).toMatchObject({
+      attributedPrs: 1,
+      ciEvaluated: 1,
+      firstPassCiPassed: 1,
+      firstPassCiRate: 100,
+      avgCiPasses: 1,
+    });
+    // Zero-turn models stay out of the latency table.
+    expect(
+      analytics.speedBottlenecks.byModel.some((m) => m.providerId === 'attr-e'),
+    ).toBe(false);
   });
 
   it('registers dashboard and scan-all routes skipping already-scanning projects', async () => {
