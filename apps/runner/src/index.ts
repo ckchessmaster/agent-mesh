@@ -7,6 +7,7 @@ import {
   runDesktopMcpServerStdio,
 } from './desktop/index.js';
 import { parseMemoryMcpCliArgs, runMemoryMcpServerStdio } from './memory/index.js';
+import { parseEphemeralDbMcpCliArgs, runEphemeralDbMcpServerStdio } from './ephemeral-db/index.js';
 import { parseSkillsMcpCliArgs, runSkillsMcpServerStdio } from './skills/index.js';
 import {
   parseMcpApprovalProxyCliArgs,
@@ -307,6 +308,17 @@ export async function runRunnerCli(argv: string[] = process.argv): Promise<void>
       projectId: mcpArgs.projectId,
       sessionId: mcpArgs.sessionId,
       turnId: mcpArgs.turnId,
+    });
+    process.exit(0);
+    return;
+  }
+
+  if (argv.includes('--ephemeral-db-mcp-server')) {
+    const mcpArgs = parseEphemeralDbMcpCliArgs(argv.slice(2));
+    await runEphemeralDbMcpServerStdio({
+      apiBaseUrl: mcpArgs.apiBaseUrl,
+      turnToken: mcpArgs.turnToken,
+      runnerId: mcpArgs.runnerId,
     });
     process.exit(0);
     return;

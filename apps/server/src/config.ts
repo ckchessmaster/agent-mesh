@@ -155,6 +155,28 @@ export const EnvSchema = z.object({
     .int()
     .positive()
     .default(2 * 60 * 60 * 1000),
+
+  EPHEMERAL_PG_ADMIN_URL: optionalTrimmedString,
+  EPHEMERAL_PG_ALLOWED_HOSTS: optionalTrimmedString,
+  EPHEMERAL_PG_IN_CLUSTER_HOST: optionalTrimmedString,
+  EPHEMERAL_PG_IN_CLUSTER_PORT: z.coerce.number().int().min(1).max(65535).default(5432),
+  EPHEMERAL_PG_IN_CLUSTER_SSLMODE: z
+    .enum(['disable', 'allow', 'prefer', 'require', 'verify-ca', 'verify-full'])
+    .default('require'),
+  EPHEMERAL_PG_LAN_HOST: optionalTrimmedString,
+  EPHEMERAL_PG_LAN_PORT: z.coerce.number().int().min(1).max(65535).default(5432),
+  EPHEMERAL_PG_LAN_SSLMODE: z
+    .enum(['disable', 'allow', 'prefer', 'require', 'verify-ca', 'verify-full'])
+    .default('require'),
+  EPHEMERAL_DB_DEFAULT_TTL_MINUTES: z.coerce.number().int().min(1).max(1440).default(60),
+  EPHEMERAL_DB_MAX_TTL_MINUTES: z.coerce.number().int().min(1).max(10080).default(240),
+  EPHEMERAL_DB_SESSION_IDLE_TTL_MINUTES: z.coerce.number().int().min(1).max(10080).default(1440),
+  EPHEMERAL_DB_MAX_GLOBAL_LEASES: z.coerce.number().int().min(1).max(500).default(20),
+  EPHEMERAL_DB_MAX_SESSION_LEASES: z.coerce.number().int().min(1).max(50).default(3),
+  EPHEMERAL_DB_MAX_PROJECT_LEASES: z.coerce.number().int().min(1).max(200).default(10),
+  EPHEMERAL_DB_REAPER_INTERVAL_MS: z.coerce.number().int().min(5000).default(60_000),
+  EPHEMERAL_DB_ORPHAN_GRACE_MS: z.coerce.number().int().min(1000).default(300_000),
+  EPHEMERAL_DB_MAX_DROP_ATTEMPTS: z.coerce.number().int().min(1).max(50).default(5),
 });
 
 export type RawEnv = z.infer<typeof EnvSchema>;
@@ -229,6 +251,24 @@ export interface AppConfig {
   maxAttachmentBytes: number;
   turnInactivityTimeoutMs: number;
   turnMaxWallClockMs: number;
+
+  ephemeralPgAdminUrl?: string;
+  ephemeralPgAllowedHosts: string[];
+  ephemeralPgInClusterHost?: string;
+  ephemeralPgInClusterPort: number;
+  ephemeralPgInClusterSslmode: string;
+  ephemeralPgLanHost?: string;
+  ephemeralPgLanPort: number;
+  ephemeralPgLanSslmode: string;
+  ephemeralDbDefaultTtlMinutes: number;
+  ephemeralDbMaxTtlMinutes: number;
+  ephemeralDbSessionIdleTtlMinutes: number;
+  ephemeralDbMaxGlobalLeases: number;
+  ephemeralDbMaxSessionLeases: number;
+  ephemeralDbMaxProjectLeases: number;
+  ephemeralDbReaperIntervalMs: number;
+  ephemeralDbOrphanGraceMs: number;
+  ephemeralDbMaxDropAttempts: number;
 
   /**
    * Env var names that were explicitly present (non-blank) in the environment
@@ -378,6 +418,26 @@ export function loadConfig(
     maxAttachmentBytes: parsed.MAX_ATTACHMENT_BYTES,
     turnInactivityTimeoutMs: parsed.TURN_INACTIVITY_TIMEOUT_MS,
     turnMaxWallClockMs: parsed.TURN_MAX_WALL_CLOCK_MS,
+
+    ephemeralPgAdminUrl: parsed.EPHEMERAL_PG_ADMIN_URL,
+    ephemeralPgAllowedHosts: parseCsvListEnv(parsed.EPHEMERAL_PG_ALLOWED_HOSTS, {
+      lowercase: true,
+    }),
+    ephemeralPgInClusterHost: parsed.EPHEMERAL_PG_IN_CLUSTER_HOST,
+    ephemeralPgInClusterPort: parsed.EPHEMERAL_PG_IN_CLUSTER_PORT,
+    ephemeralPgInClusterSslmode: parsed.EPHEMERAL_PG_IN_CLUSTER_SSLMODE,
+    ephemeralPgLanHost: parsed.EPHEMERAL_PG_LAN_HOST,
+    ephemeralPgLanPort: parsed.EPHEMERAL_PG_LAN_PORT,
+    ephemeralPgLanSslmode: parsed.EPHEMERAL_PG_LAN_SSLMODE,
+    ephemeralDbDefaultTtlMinutes: parsed.EPHEMERAL_DB_DEFAULT_TTL_MINUTES,
+    ephemeralDbMaxTtlMinutes: parsed.EPHEMERAL_DB_MAX_TTL_MINUTES,
+    ephemeralDbSessionIdleTtlMinutes: parsed.EPHEMERAL_DB_SESSION_IDLE_TTL_MINUTES,
+    ephemeralDbMaxGlobalLeases: parsed.EPHEMERAL_DB_MAX_GLOBAL_LEASES,
+    ephemeralDbMaxSessionLeases: parsed.EPHEMERAL_DB_MAX_SESSION_LEASES,
+    ephemeralDbMaxProjectLeases: parsed.EPHEMERAL_DB_MAX_PROJECT_LEASES,
+    ephemeralDbReaperIntervalMs: parsed.EPHEMERAL_DB_REAPER_INTERVAL_MS,
+    ephemeralDbOrphanGraceMs: parsed.EPHEMERAL_DB_ORPHAN_GRACE_MS,
+    ephemeralDbMaxDropAttempts: parsed.EPHEMERAL_DB_MAX_DROP_ATTEMPTS,
 
     explicitEnvVars: new Set(
       Object.keys(env).filter(

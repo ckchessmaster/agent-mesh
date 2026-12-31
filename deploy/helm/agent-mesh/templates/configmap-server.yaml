@@ -94,3 +94,27 @@ data:
   {{- if .Values.server.config.vapid.subject }}
   VAPID_SUBJECT: {{ .Values.server.config.vapid.subject | quote }}
   {{- end }}
+  {{- with .Values.server.config.ephemeralDb }}
+  {{- if .allowedHosts }}
+  EPHEMERAL_PG_ALLOWED_HOSTS: {{ .allowedHosts | quote }}
+  {{- end }}
+  {{- if .inClusterHost }}
+  EPHEMERAL_PG_IN_CLUSTER_HOST: {{ .inClusterHost | quote }}
+  {{- end }}
+  EPHEMERAL_PG_IN_CLUSTER_PORT: {{ .inClusterPort | default 5432 | quote }}
+  EPHEMERAL_PG_IN_CLUSTER_SSLMODE: {{ .inClusterSslmode | default "require" | quote }}
+  {{- if .lanHost }}
+  EPHEMERAL_PG_LAN_HOST: {{ .lanHost | quote }}
+  {{- end }}
+  EPHEMERAL_PG_LAN_PORT: {{ .lanPort | default 5432 | quote }}
+  EPHEMERAL_PG_LAN_SSLMODE: {{ .lanSslmode | default "require" | quote }}
+  EPHEMERAL_DB_DEFAULT_TTL_MINUTES: {{ .defaultTtlMinutes | default 60 | quote }}
+  EPHEMERAL_DB_MAX_TTL_MINUTES: {{ .maxTtlMinutes | default 240 | quote }}
+  EPHEMERAL_DB_SESSION_IDLE_TTL_MINUTES: {{ .sessionIdleTtlMinutes | default 1440 | quote }}
+  EPHEMERAL_DB_MAX_GLOBAL_LEASES: {{ .maxGlobalLeases | default 20 | quote }}
+  EPHEMERAL_DB_MAX_SESSION_LEASES: {{ .maxSessionLeases | default 3 | quote }}
+  EPHEMERAL_DB_MAX_PROJECT_LEASES: {{ .maxProjectLeases | default 10 | quote }}
+  EPHEMERAL_DB_REAPER_INTERVAL_MS: {{ .reaperIntervalMs | default 60000 | quote }}
+  EPHEMERAL_DB_ORPHAN_GRACE_MS: {{ .orphanGraceMs | default 300000 | quote }}
+  EPHEMERAL_DB_MAX_DROP_ATTEMPTS: {{ .maxDropAttempts | default 5 | quote }}
+  {{- end }}

@@ -17,6 +17,7 @@ import type {
   DashboardOverviewResponse,
   DashboardRecentShip,
   DashboardReadyToShipSession,
+  DashboardCompletedSession,
   DashboardSecurityProjectSummary,
   DashboardShippingBreakdown,
   ScanAllSecurityResponse,
@@ -211,6 +212,7 @@ export type {
   DashboardOverviewResponse,
   DashboardRecentShip,
   DashboardReadyToShipSession,
+  DashboardCompletedSession,
   DashboardSecurityProjectSummary,
   DashboardShippingBreakdown,
   ScanAllSecurityResponse,
@@ -569,6 +571,8 @@ export interface ProjectDto {
   preferredRunner: string | null;
   useWorktrees: boolean;
   securityScanEnabled: boolean;
+  ephemeralDbEnabled?: boolean;
+  ephemeralDbEnvVar?: string;
   pinned: boolean;
   archivedAt: string | null;
   repoIds: string[];
@@ -649,6 +653,8 @@ export interface CreateProjectInput {
   /** `undefined` = server default (Auto); `null` = explicitly Auto. */
   preferredRunner?: string | null;
   useWorktrees?: boolean;
+  ephemeralDbEnabled?: boolean;
+  ephemeralDbEnvVar?: string;
   repoIds?: string[];
 }
 
@@ -667,6 +673,8 @@ export interface UpdateProjectInput {
   preferredRunner?: string | null;
   useWorktrees?: boolean;
   securityScanEnabled?: boolean;
+  ephemeralDbEnabled?: boolean;
+  ephemeralDbEnvVar?: string;
   pinned?: boolean;
   archivedAt?: string | null;
 }

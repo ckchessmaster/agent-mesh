@@ -153,6 +153,10 @@ export interface SessionRoutesDeps {
    * remediation session is deleted.
    */
   securityStore?: SecurityAuditStore;
+  /** Optional ephemeral test Postgres DB service for immediate archive/delete cleanup. */
+  ephemeralDbService?: {
+    dropSessionLeases: (sessionId: string) => Promise<void>;
+  };
   /**
    * Used to tear down persistent Playwright browsers when a computer-use
    * session is archived or deleted, and for the manual close-browser endpoint.
@@ -274,9 +278,12 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRoutesD
     ) {
       deps.runnerHub.clearSessionRunner(session.id);
     }
-    // Archiving a session tears down its persistent automation browser.
+    // Archiving a session tears down its persistent automation browser and ephemeral test DBs.
     if (parsed.archivedAt) {
       closeSessionBrowser(session.id);
+      if (deps.ephemeralDbService) {
+        void deps.ephemeralDbService.dropSessionLeases(session.id).catch(() => undefined);
+      }
     }
     return { session };
   });
@@ -294,6 +301,9 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRoutesD
       }
     }
     closeSessionBrowser(request.params.id);
+    if (deps.ephemeralDbService) {
+      void deps.ephemeralDbService.dropSessionLeases(request.params.id).catch(() => undefined);
+    }
     return reply.code(204).send();
   });
 

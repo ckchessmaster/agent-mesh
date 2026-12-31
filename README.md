@@ -279,3 +279,18 @@ Once side-by-side validation on `agents.local.chriskingdon.com` passes:
    ```
 4. Verify TLS certificate issuance (`kubectl -n agent-mesh get certificate`) and test login + live streaming + Web Push at `https://agents.local.chriskingdon.com`.
 5. Keep v2's database backup for a soak period, then uninstall the legacy `agent-mesh` release and Temporal when comfortable.
+
+---
+
+## 8. Ephemeral Test Postgres DBs (CloudNativePG)
+
+AgentMesh can optionally provision isolated, per-session logical PostgreSQL databases (`agentmesh_test_<id>`) with scoped non-admin roles on a dedicated **non-prod** CloudNativePG (`CNPG`) cluster reachable from both in-cluster runners (`role: pooled`) and home-LAN runners (`role: local`).
+
+> **Prerequisite:** Enabling `ephemeralDb.enabled: true` in `deploy/helm/agent-mesh/values.yaml` requires the **CloudNativePG operator** (`postgresql.cnpg.io/v1` CRDs) to be installed in the cluster. It defaults to `false` so standard installs work without CNPG.
+
+### Safety & Network Setup
+- **Never** point `EPHEMERAL_PG_ADMIN_URL` at AgentMesh's own control-plane `DATABASE_URL` or any production database. `EPHEMERAL_PG_ALLOWED_HOSTS` must be explicitly configured (fail-closed) and rejects any host sharing `host:port` with `DATABASE_URL`.
+- **Home-LAN exposure (no OPNsense changes needed when LAN already routes to cluster):** Set `ephemeralDb.lan.enabled: true` to expose a MetalLB `LoadBalancer` Service on port `5432` (optionally set `loadBalancerIP` and `loadBalancerSourceRanges`). **Never** expose port `5432` via public Ingress, Cloudflare Tunnel, or WAN port-forwarding.
+- **TLS:** Generated connection strings default to `sslmode=require` (configurable via `server.config.ephemeralDb.inClusterSslmode` / `lanSslmode`).
+- **Auto-provisioning & Tools:** Enable **Enable Ephemeral Test Postgres DB** in Project Settings to lazily auto-provision a DB on non-plan turns and inject `TEST_DATABASE_URL` (plus `TEST_POSTGRES_CONNECTION_STRING`). External MCP clients with `ephemeral_db:read` / `ephemeral_db:write` scopes can call `ephemeral_db_create`, `ephemeral_db_extend`, `ephemeral_db_drop`, `ephemeral_db_list`, and `ephemeral_db_status`.
+- **Lifecycle Cleanup:** Session-bound DBs use a sliding idle TTL (default 24h) and are automatically dropped when a session transitions to `completed` (PR merge in `auto_merge` / release finish in `merge_and_release`), is archived, or is deleted.

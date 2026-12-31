@@ -38,6 +38,10 @@ import type { ProviderAccountStore } from '../routing/provider-store.js';
 import type { ShipRunStore } from '../ship/ship-store.js';
 import type { SecurityAuditStore } from '../security/security-audit-store.js';
 import type { RunnerDispatcher } from '../runner/runner-hub.js';
+import {
+  EphemeralDbError,
+  type EphemeralDbService,
+} from '../ephemeral-db/ephemeral-db-service.js';
 
 export const INBOUND_MCP_SERVER_NAME = 'agentmesh';
 /** Version reported in `initialize.serverInfo` (matches the server package line). */
@@ -108,6 +112,7 @@ export interface McpToolDeps {
   securityStore?: SecurityAuditStore;
   runnerDispatcher?: RunnerDispatcher;
   dashboardService?: DashboardService;
+  ephemeralDbService?: EphemeralDbService;
   publicAppUrl?: string;
 }
 
@@ -649,6 +654,90 @@ const DashboardOverviewArgsSchema = z.object({
   attentionLimit: z.number().int().min(1).max(50).optional(),
   recentShipsLimit: z.number().int().min(1).max(50).optional(),
 });
+
+const EphemeralDbCreateArgsSchema = z.object({
+  sessionId: z.string().trim().min(1).optional(),
+  projectId: z.string().trim().min(1).optional(),
+  runnerId: z.string().trim().min(1).optional(),
+  ttlMinutes: z.number().int().min(1).max(10080).optional(),
+});
+
+const EphemeralDbRefArgsSchema = z
+  .object({
+    leaseId: z.string().trim().min(1).optional(),
+    dbName: z.string().trim().min(1).optional(),
+  })
+  .refine((v) => Boolean(v.leaseId || v.dbName), {
+    message: 'Either leaseId or dbName is required.',
+  });
+
+const EphemeralDbExtendArgsSchema = z
+  .object({
+    leaseId: z.string().trim().min(1).optional(),
+    dbName: z.string().trim().min(1).optional(),
+    extendMinutes: z.number().int().min(1).max(1440),
+  })
+  .refine((v) => Boolean(v.leaseId || v.dbName), {
+    message: 'Either leaseId or dbName is required.',
+  });
+
+const EphemeralDbListArgsSchema = z.object({
+  projectId: z.string().trim().min(1).optional(),
+  sessionId: z.string().trim().min(1).optional(),
+  status: z.enum(['active', 'dropping', 'dropped', 'drop_failed', 'all']).optional(),
+  limit: z.number().int().min(1).max(100).optional(),
+});
+
+const EphemeralDbStatusArgsSchema = z.object({
+  projectId: z.string().trim().min(1).optional(),
+});
+
+function mapEphemeralDbError(err: unknown): never {
+  if (err instanceof EphemeralDbError) {
+    if (err.code === 'unsafe_target') throw new McpToolError('forbidden', err.message);
+    if (err.code === 'not_found') throw new McpToolError('not_found', err.message);
+    if (err.code === 'capacity_exceeded') throw new McpToolError('conflict', err.message);
+    if (err.code === 'invalid_identifier' || err.code === 'validation_error') {
+      throw new McpToolError('validation_error', err.message);
+    }
+    throw new McpToolError('internal_error', err.message);
+  }
+  throw err;
+}
+
+function serializeLeasePublic(lease: {
+  id: string;
+  dbName: string;
+  roleName: string;
+  sessionId: string | null;
+  projectId: string | null;
+  runnerId: string | null;
+  endpointType: string;
+  status: string;
+  createdAt: string;
+  lastUsedAt: string;
+  expiresAt: string;
+  droppedAt: string | null;
+  dropAttempts: number;
+  lastError: string | null;
+}) {
+  return {
+    leaseId: lease.id,
+    dbName: lease.dbName,
+    roleName: lease.roleName,
+    sessionId: lease.sessionId,
+    projectId: lease.projectId,
+    runnerId: lease.runnerId,
+    endpointType: lease.endpointType,
+    status: lease.status,
+    createdAt: lease.createdAt,
+    lastUsedAt: lease.lastUsedAt,
+    expiresAt: lease.expiresAt,
+    droppedAt: lease.droppedAt,
+    dropAttempts: lease.dropAttempts,
+    lastError: lease.lastError,
+  };
+}
 
 const DASHBOARD_ANALYTICS_CAVEATS = [
   'retryShipRun resets ciFixAttempts and reviewFixAttempts to 0 on manual retry, so retried runs appear first-pass.',
@@ -2354,6 +2443,222 @@ const TOOL_IMPLEMENTATIONS: ToolImplementation[] = [
         securityIncluded: false,
         caveats: [...DASHBOARD_OVERVIEW_CAVEATS],
       };
+    },
+  },
+  // ---------------- ephemeral test postgres dbs ----------------
+  {
+    definition: {
+      name: 'ephemeral_db_create',
+      description:
+        'Create an isolated ephemeral logical PostgreSQL database (agentmesh_test_*) with a scoped non-admin role on the dedicated non-prod CNPG cluster. Zero superuser credentials are ever exposed. Endpoint host (in_cluster vs lan) is automatically derived from the runner role (pooled -> in_cluster, local -> lan; fallback lan when unknown/offline).',
+      scope: 'ephemeral_db:write',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          sessionId: { type: 'string', description: 'Optional AgentMesh session id to bind this lease to (uses sliding idle TTL and cleans up on complete/archive/delete).' },
+          projectId: { type: 'string', description: 'Optional project id for scoping and quotas. Required for project-scoped MCP keys.' },
+          runnerId: { type: 'string', description: 'Optional runner id used to select in_cluster vs lan endpoint automatically.' },
+          ttlMinutes: { type: 'integer', minimum: 1, maximum: 10080, description: 'TTL in minutes for unbound leases (bounded by server default/max).' },
+        },
+        additionalProperties: false,
+      },
+    },
+    async execute(rawArgs, ctx) {
+      const args = parseArgs(EphemeralDbCreateArgsSchema, rawArgs);
+      if (!ctx.deps.ephemeralDbService) {
+        throw new McpToolError('internal_error', 'Ephemeral DB service is not configured.');
+      }
+
+      let resolvedProjectId: string | null = args.projectId ?? null;
+      let resolvedRunnerId: string | null = args.runnerId ?? null;
+
+      if (args.sessionId) {
+        const session = await loadAccessibleSession(ctx, args.sessionId);
+        if (resolvedProjectId && session.projectId !== resolvedProjectId) {
+          throw new McpToolError(
+            'validation_error',
+            `Session "${args.sessionId}" does not belong to project "${resolvedProjectId}".`,
+          );
+        }
+        resolvedProjectId = session.projectId ?? null;
+        if (!resolvedRunnerId) {
+          resolvedRunnerId = session.lastRunnerId ?? null;
+        }
+      }
+
+      // Strict fail-closed guard: project-scoped keys can never create unscoped (null) DBs.
+      assertMutationAllowed(ctx.key, resolvedProjectId);
+      if (resolvedProjectId) {
+        await assertProjectExists(ctx, resolvedProjectId);
+      }
+
+      try {
+        return await ctx.deps.ephemeralDbService.create({
+          sessionId: args.sessionId ?? null,
+          projectId: resolvedProjectId,
+          runnerId: resolvedRunnerId,
+          ttlMinutes: args.ttlMinutes,
+        });
+      } catch (err) {
+        mapEphemeralDbError(err);
+      }
+    },
+  },
+  {
+    definition: {
+      name: 'ephemeral_db_drop',
+      description:
+        'Terminate lingering connections and drop an ephemeral test database and its scoped role by leaseId or dbName.',
+      scope: 'ephemeral_db:write',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          leaseId: { type: 'string' },
+          dbName: { type: 'string' },
+        },
+        additionalProperties: false,
+      },
+    },
+    async execute(rawArgs, ctx) {
+      const args = parseArgs(EphemeralDbRefArgsSchema, rawArgs);
+      if (!ctx.deps.ephemeralDbService) {
+        throw new McpToolError('internal_error', 'Ephemeral DB service is not configured.');
+      }
+      const lease = args.leaseId
+        ? await ctx.deps.ephemeralDbService.store.getById(args.leaseId)
+        : await ctx.deps.ephemeralDbService.store.getByDbName(args.dbName!);
+      if (!lease) {
+        throw new McpToolError(
+          'not_found',
+          `Ephemeral database lease "${args.leaseId ?? args.dbName}" not found.`,
+        );
+      }
+      assertMutationAllowed(ctx.key, lease.projectId ?? null);
+      try {
+        return await ctx.deps.ephemeralDbService.dropLease(lease);
+      } catch (err) {
+        mapEphemeralDbError(err);
+      }
+    },
+  },
+  {
+    definition: {
+      name: 'ephemeral_db_extend',
+      description:
+        'Extend the TTL of an active ephemeral test database lease (bounded by max TTL for unbound leases or sliding idle TTL for session-bound leases).',
+      scope: 'ephemeral_db:write',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          leaseId: { type: 'string' },
+          dbName: { type: 'string' },
+          extendMinutes: { type: 'integer', minimum: 1, maximum: 1440 },
+        },
+        required: ['extendMinutes'],
+        additionalProperties: false,
+      },
+    },
+    async execute(rawArgs, ctx) {
+      const args = parseArgs(EphemeralDbExtendArgsSchema, rawArgs);
+      if (!ctx.deps.ephemeralDbService) {
+        throw new McpToolError('internal_error', 'Ephemeral DB service is not configured.');
+      }
+      const lease = args.leaseId
+        ? await ctx.deps.ephemeralDbService.store.getById(args.leaseId)
+        : await ctx.deps.ephemeralDbService.store.getByDbName(args.dbName!);
+      if (!lease) {
+        throw new McpToolError(
+          'not_found',
+          `Ephemeral database lease "${args.leaseId ?? args.dbName}" not found.`,
+        );
+      }
+      assertMutationAllowed(ctx.key, lease.projectId ?? null);
+      try {
+        const updated = await ctx.deps.ephemeralDbService.extendLease(lease, args.extendMinutes);
+        return {
+          leaseId: updated.id,
+          dbName: updated.dbName,
+          expiresAt: updated.expiresAt,
+        };
+      } catch (err) {
+        mapEphemeralDbError(err);
+      }
+    },
+  },
+  {
+    definition: {
+      name: 'ephemeral_db_list',
+      description:
+        'List active or recent ephemeral test database leases without exposing passwords or connection strings.',
+      scope: 'ephemeral_db:read',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string' },
+          sessionId: { type: 'string' },
+          status: {
+            type: 'string',
+            enum: ['active', 'dropping', 'dropped', 'drop_failed', 'all'],
+            default: 'active',
+          },
+          limit: { type: 'integer', minimum: 1, maximum: 100, default: 50 },
+        },
+        additionalProperties: false,
+      },
+    },
+    async execute(rawArgs, ctx) {
+      const args = parseArgs(EphemeralDbListArgsSchema, rawArgs);
+      if (!ctx.deps.ephemeralDbService) {
+        throw new McpToolError('internal_error', 'Ephemeral DB service is not configured.');
+      }
+      if (args.projectId) {
+        assertSessionAllowed(ctx.key, args.projectId);
+      }
+      if (args.sessionId) {
+        await loadAccessibleSession(ctx, args.sessionId);
+      }
+      const leases = await ctx.deps.ephemeralDbService.store.list({
+        projectId: args.projectId,
+        projectIds:
+          !args.projectId && ctx.key.allowedProjectIds !== null
+            ? ctx.key.allowedProjectIds
+            : undefined,
+        sessionId: args.sessionId,
+        status: args.status ?? 'active',
+        limit: args.limit ?? 50,
+      });
+      return {
+        leases: leases.map(serializeLeasePublic),
+        total: leases.length,
+      };
+    },
+  },
+  {
+    definition: {
+      name: 'ephemeral_db_status',
+      description:
+        'Inspect ephemeral test Postgres pool configuration, reachability, active lease counts, drop failures, and endpoint metadata (no credentials). Project-scoped keys receive counts restricted to their allowlisted projects.',
+      scope: 'ephemeral_db:read',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string' },
+        },
+        additionalProperties: false,
+      },
+    },
+    async execute(rawArgs, ctx) {
+      const args = parseArgs(EphemeralDbStatusArgsSchema, rawArgs);
+      if (!ctx.deps.ephemeralDbService) {
+        throw new McpToolError('internal_error', 'Ephemeral DB service is not configured.');
+      }
+      if (args.projectId) {
+        assertSessionAllowed(ctx.key, args.projectId);
+      }
+      const allowedProjectIds = args.projectId
+        ? [args.projectId]
+        : ctx.key.allowedProjectIds;
+      return await ctx.deps.ephemeralDbService.getStatus({ allowedProjectIds });
     },
   },
 ];

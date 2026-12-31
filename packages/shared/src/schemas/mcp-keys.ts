@@ -21,6 +21,8 @@ export const MCP_KEY_SCOPES = [
   'sessions:write',
   'mcp_servers:read',
   'mcp_servers:write',
+  'ephemeral_db:read',
+  'ephemeral_db:write',
   'mcp:delegate',
 ] as const;
 
@@ -42,7 +44,14 @@ export const MCP_KEY_PRESET_SCOPES: Record<
   Exclude<McpKeyPermissionPreset, 'custom'>,
   readonly McpKeyScope[]
 > = {
-  read_only: ['memories:read', 'skills:read', 'projects:read', 'sessions:read', 'mcp_servers:read'],
+  read_only: [
+    'memories:read',
+    'skills:read',
+    'projects:read',
+    'sessions:read',
+    'mcp_servers:read',
+    'ephemeral_db:read',
+  ],
   planner: [
     'memories:read',
     'memories:write',
@@ -51,6 +60,7 @@ export const MCP_KEY_PRESET_SCOPES: Record<
     'sessions:read',
     'sessions:plan',
     'mcp_servers:read',
+    'ephemeral_db:read',
   ],
   agent: [
     'memories:read',
@@ -58,9 +68,11 @@ export const MCP_KEY_PRESET_SCOPES: Record<
     'projects:read',
     'sessions:read',
     'mcp_servers:read',
+    'ephemeral_db:read',
     'memories:write',
     'memories:delete',
     'sessions:write',
+    'ephemeral_db:write',
   ],
   full: [
     'memories:read',
@@ -74,6 +86,8 @@ export const MCP_KEY_PRESET_SCOPES: Record<
     'sessions:write',
     'mcp_servers:read',
     'mcp_servers:write',
+    'ephemeral_db:read',
+    'ephemeral_db:write',
   ],
 };
 

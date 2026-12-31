@@ -268,6 +268,7 @@ export const SessionStatusSchema = z.enum([
   'running',
   'waiting_user',
   'shipping',
+  'completed',
   'error',
   'archived',
 ]);
@@ -769,6 +770,13 @@ export const ProjectSchema = z.object({
   preferredRunner: RunnerTargetSchema.nullable().default(null),
   useWorktrees: z.boolean().default(true),
   securityScanEnabled: z.boolean().default(false),
+  ephemeralDbEnabled: z.boolean().default(false),
+  ephemeralDbEnvVar: z
+    .string()
+    .trim()
+    .regex(/^[A-Z_][A-Z0-9_]*$/, 'Must be a valid uppercase environment variable name')
+    .max(64)
+    .default('TEST_DATABASE_URL'),
   pinned: z.boolean().default(false),
   archivedAt: z.string().datetime().nullable().optional(),
   createdAt: z.string().datetime(),
@@ -790,6 +798,13 @@ export const CreateProjectInputSchema = z.object({
   preferredRunner: RunnerTargetSchema.nullable().optional(),
   useWorktrees: z.boolean().optional(),
   securityScanEnabled: z.boolean().optional(),
+  ephemeralDbEnabled: z.boolean().optional(),
+  ephemeralDbEnvVar: z
+    .string()
+    .trim()
+    .regex(/^[A-Z_][A-Z0-9_]*$/, 'Must be a valid uppercase environment variable name')
+    .max(64)
+    .optional(),
   repoIds: z.array(z.string().min(1)).optional(),
 });
 export type CreateProjectInput = z.infer<typeof CreateProjectInputSchema>;
@@ -808,6 +823,13 @@ export const UpdateProjectInputSchema = z.object({
   preferredRunner: RunnerTargetSchema.nullable().optional(),
   useWorktrees: z.boolean().optional(),
   securityScanEnabled: z.boolean().optional(),
+  ephemeralDbEnabled: z.boolean().optional(),
+  ephemeralDbEnvVar: z
+    .string()
+    .trim()
+    .regex(/^[A-Z_][A-Z0-9_]*$/, 'Must be a valid uppercase environment variable name')
+    .max(64)
+    .optional(),
   pinned: z.boolean().optional(),
   archivedAt: z.string().datetime().nullable().optional(),
 });
@@ -1579,6 +1601,7 @@ export const RESERVED_MCP_SERVER_NAMES = [
   'agentmesh-desktop',
   'agentmesh-memory',
   'agentmesh-skills',
+  'agentmesh-ephemeral-db',
 ] as const;
 
 export const MCP_SERVER_NAME_MAX_LENGTH = 64;

@@ -4,6 +4,12 @@ import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
+import {
+  EphemeralDbService,
+  InMemoryEphemeralDbStore,
+  type EphemeralDbAdminClient,
+  type EphemeralDbAdminDriver,
+} from '../ephemeral-db/index.js';
 import { MCP_KEY_PRESET_SCOPES, MCP_KEY_SCOPES } from '@agentmesh/shared';
 
 function createTestConfig(overrides: Partial<NodeJS.ProcessEnv> = {}) {
@@ -316,12 +322,16 @@ describe('inbound MCP endpoint (POST /mcp)', () => {
     expect(roTools).toContain('mcp_server_list');
     expect(roTools).toContain('dashboard_analytics');
     expect(roTools).toContain('dashboard_overview');
+    expect(roTools).toContain('ephemeral_db_list');
+    expect(roTools).toContain('ephemeral_db_status');
     expect(roTools).not.toContain('memory_save');
     expect(roTools).not.toContain('session_create');
+    expect(roTools).not.toContain('ephemeral_db_create');
     // +session_summary, repo_list_files, repo_read_file, artifact_list,
     // artifact_get, security_finding_list (all projects:read/sessions:read),
-    // +dashboard_analytics, dashboard_overview (sessions:read).
-    expect(roTools).toHaveLength(18);
+    // +dashboard_analytics, dashboard_overview (sessions:read),
+    // +ephemeral_db_list, ephemeral_db_status (ephemeral_db:read).
+    expect(roTools).toHaveLength(20);
 
     const agent = await app.inject({
       method: 'POST',
@@ -336,11 +346,14 @@ describe('inbound MCP endpoint (POST /mcp)', () => {
     expect(agentTools).toContain('session_send_message');
     expect(agentTools).toContain('dashboard_analytics');
     expect(agentTools).toContain('dashboard_overview');
+    expect(agentTools).toContain('ephemeral_db_create');
+    expect(agentTools).toContain('ephemeral_db_drop');
+    expect(agentTools).toContain('ephemeral_db_extend');
     expect(agentTools).not.toContain('skill_create');
-    // +6 read-scope tools +memory_upsert (memories:write); no sessions:plan tools.
+    // +6 read-scope tools +memory_upsert (memories:write) +5 ephemeral_db_*; no sessions:plan tools.
     expect(agentTools).not.toContain('session_create_grill');
     expect(agentTools).not.toContain('artifact_create');
-    expect(agentTools).toHaveLength(25);
+    expect(agentTools).toHaveLength(30);
 
     const full = await app.inject({
       method: 'POST',
@@ -348,9 +361,8 @@ describe('inbound MCP endpoint (POST /mcp)', () => {
       headers: await headersFor([...MCP_KEY_SCOPES], 'Full'),
       payload: { jsonrpc: '2.0', id: 1, method: 'tools/list' },
     });
-    // Full preset holds every scope, including sessions:plan (session_create_grill,
-    // artifact_create) — 33 tools total.
-    expect(((full.json() as JsonRpcResponse).result?.tools ?? [])).toHaveLength(33);
+    // Full preset holds every scope, including sessions:plan and ephemeral_db:* — 38 tools total.
+    expect(((full.json() as JsonRpcResponse).result?.tools ?? [])).toHaveLength(38);
 
     // Planner preset: sessions:plan tools are visible, sessions:write tools are not.
     const planner = await app.inject({
@@ -2180,5 +2192,128 @@ describe('planning handoff & guardrail tools (POST /mcp)', () => {
     expect(denied.payload['errorCode']).toBe('forbidden');
 
     expect(projA.id).toBeTruthy();
+  });
+
+  it('enforces scopes, policy.readOnly, allowSessionWrites independence, and strict project isolation on ephemeral_db_* tools', async () => {
+    const fakeClient: EphemeralDbAdminClient = {
+      async query() {
+        return { rows: [] };
+      },
+    };
+    const fakeDriver: EphemeralDbAdminDriver = {
+      ping: vi.fn(async () => true),
+      withAdminClient: (fn) => fn(fakeClient),
+      withDatabaseClient: (_db, fn) => fn(fakeClient),
+      close: vi.fn(async () => undefined),
+    };
+    const ephStore = new InMemoryEphemeralDbStore();
+    const ephService = new EphemeralDbService({
+      config: {
+        adminUrl: 'postgresql://prov:pw@ephemeral-pg.test.svc.cluster.local:5432/ephemeral_admin',
+        controlPlaneDatabaseUrl: 'postgresql://app:pw@prod-pg.svc.cluster.local:5432/agentmesh',
+        allowedHosts: ['ephemeral-pg.test.svc.cluster.local:5432'],
+        inClusterHost: 'ephemeral-pg.test.svc.cluster.local',
+        inClusterPort: 5432,
+        inClusterSslmode: 'require',
+        lanHost: '192.168.1.50',
+        lanPort: 5432,
+        lanSslmode: 'require',
+        defaultTtlMinutes: 60,
+        maxTtlMinutes: 240,
+        sessionIdleTtlMinutes: 1440,
+        maxGlobalLeases: 10,
+        maxSessionLeases: 3,
+        maxProjectLeases: 10,
+        orphanGraceMs: 300_000,
+        maxDropAttempts: 5,
+      },
+      store: ephStore,
+      driver: fakeDriver,
+    });
+
+    const app = await buildApp({
+      config: createTestConfig({ MCP_ALLOW_SESSION_WRITES: 'false' }),
+      ephemeralDbStore: ephStore,
+      ephemeralDbService: ephService,
+    });
+    apps.push(app);
+    await app.ready();
+
+    const projA = await app.ctx.projectStore.create({ name: 'Budget App' });
+    const projB = await app.ctx.projectStore.create({ name: 'Other App' });
+
+    const scopedKey = await createKey(app, 'Budget DB Key', ['ephemeral_db:read', 'ephemeral_db:write'], {
+      allowedProjectIds: [projA.id],
+    });
+    const readOnlyKey = await createKey(app, 'RO DB Key', ['ephemeral_db:read'], {
+      allowedProjectIds: [projA.id],
+    });
+
+    // Project-scoped key cannot create unscoped (null projectId) DB
+    const unscopedDenied = await callTool(app, scopedKey, 'ephemeral_db_create', {});
+    expect(unscopedDenied.isError).toBe(true);
+    expect(unscopedDenied.payload['errorCode']).toBe('forbidden');
+
+    // Works even when MCP_ALLOW_SESSION_WRITES=false
+    const createdA = await callTool(app, scopedKey, 'ephemeral_db_create', { projectId: projA.id });
+    expect(createdA.isError).toBeFalsy();
+    const leaseId = String(createdA.payload['leaseId']);
+    expect(String(createdA.payload['databaseUrl'])).toContain('sslmode=require');
+
+    // Cross-project create/list/status denied
+    const crossCreate = await callTool(app, scopedKey, 'ephemeral_db_create', { projectId: projB.id });
+    expect(crossCreate.isError).toBe(true);
+    expect(crossCreate.payload['errorCode']).toBe('forbidden');
+
+    // List never leaks credentials
+    const listRes = await callTool(app, readOnlyKey, 'ephemeral_db_list', {});
+    expect(listRes.isError).toBeFalsy();
+    const listText = JSON.stringify(listRes.payload);
+    expect(listText).not.toContain('databaseUrl');
+    expect(listText).not.toContain('pw');
+
+    // Status scopes active count and redacts global orphansDetected for restricted keys
+    const statusRes = await callTool(app, readOnlyKey, 'ephemeral_db_status', {});
+    expect(statusRes.isError).toBeFalsy();
+    expect(statusRes.payload['activeLeases']).toBe(1);
+    expect(statusRes.payload['orphansDetected']).toBeNull();
+
+    // Extend & drop work for owning project key
+    const extRes = await callTool(app, scopedKey, 'ephemeral_db_extend', {
+      leaseId,
+      extendMinutes: 30,
+    });
+    expect(extRes.isError).toBeFalsy();
+
+    const dropRes = await callTool(app, scopedKey, 'ephemeral_db_drop', { leaseId });
+    expect(dropRes.isError).toBeFalsy();
+    expect(dropRes.payload['status']).toBe('dropped');
+
+    // Read-only key cannot create
+    const roCreate = await callTool(app, readOnlyKey, 'ephemeral_db_create', { projectId: projA.id });
+    expect(roCreate.isError).toBe(true);
+    expect(roCreate.payload['errorCode']).toBe('forbidden');
+
+    // Server-wide MCP_READ_ONLY=true hides write tools
+    const roApp = await buildApp({
+      config: createTestConfig({ MCP_READ_ONLY: 'true' }),
+      ephemeralDbStore: ephStore,
+      ephemeralDbService: ephService,
+    });
+    apps.push(roApp);
+    await roApp.ready();
+    const roAppKey = await createKey(roApp, 'Full on RO', ['ephemeral_db:read', 'ephemeral_db:write']);
+    const roListRes = await roApp.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { authorization: `Bearer ${roAppKey}`, 'content-type': 'application/json' },
+      payload: { jsonrpc: '2.0', id: 1, method: 'tools/list' },
+    });
+    const roToolNames = ((roListRes.json() as JsonRpcResponse).result?.tools ?? []).map((t) => t.name);
+    expect(roToolNames).toContain('ephemeral_db_list');
+    expect(roToolNames).toContain('ephemeral_db_status');
+    expect(roToolNames).not.toContain('ephemeral_db_create');
+    expect(roToolNames).not.toContain('ephemeral_db_drop');
+    expect(roToolNames).not.toContain('ephemeral_db_extend');
   });
 });

@@ -94,6 +94,8 @@ export interface ShipRunnerOptions {
   githubClientFactory?: (pat: string) => GitHubClient;
   /** Best-effort hook invoked the first time a ship run transitions to merged. */
   onPrMerged?: (session: SessionDto, run: ShipRunDto) => Promise<void> | void;
+  /** Best-effort hook invoked when a session transitions to `completed` (merge or release finished). */
+  onSessionCompleted?: (session: SessionDto, run: ShipRunDto) => Promise<void> | void;
   /** Clock provider (injectable in unit tests). */
   now?: () => Date;
   logger?: ShipRunnerLogger;
@@ -1803,7 +1805,16 @@ export class ShipRunner {
           pipelineDetails: nextDetails,
           lastError: null,
         })) ?? latest;
-      await this.deps.sessionStore.update(session.id, { status: 'idle', phase: 'qa' });
+      await this.deps.sessionStore.update(session.id, { status: 'completed', phase: 'qa' });
+      if (this.deps.onSessionCompleted) {
+        try {
+          await this.deps.onSessionCompleted(session, completed);
+        } catch (err) {
+          this.deps.logger?.warn?.(
+            `[ship] onSessionCompleted hook failed for run ${completed.id}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
       this.emitShipUpdated(completed, 'Release skipped; ship run marked completed (merged-only).');
       await this.postChatSummary(
         session.id,
@@ -3209,13 +3220,22 @@ export class ShipRunner {
         lastError: null,
       })) ?? run;
 
-    await this.deps.sessionStore.update(session.id, { status: 'idle', phase: 'qa' });
+    await this.deps.sessionStore.update(session.id, { status: 'completed', phase: 'qa' });
     if (isFirstMerge && this.deps.onPrMerged) {
       try {
         await this.deps.onPrMerged(session, completed);
       } catch (err) {
         this.deps.logger?.warn?.(
           `[ship] onPrMerged hook failed for run ${completed.id}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    if (this.deps.onSessionCompleted) {
+      try {
+        await this.deps.onSessionCompleted(session, completed);
+      } catch (err) {
+        this.deps.logger?.warn?.(
+          `[ship] onSessionCompleted hook failed for run ${completed.id}: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
     }
@@ -3324,7 +3344,16 @@ export class ShipRunner {
 
       const followerSession = await this.deps.sessionStore.getById(follower.sessionId);
       if (!followerSession) continue;
-      await this.deps.sessionStore.update(followerSession.id, { status: 'idle', phase: 'qa' });
+      await this.deps.sessionStore.update(followerSession.id, { status: 'completed', phase: 'qa' });
+      if (this.deps.onSessionCompleted) {
+        try {
+          await this.deps.onSessionCompleted(followerSession, completedFollower);
+        } catch (err) {
+          this.deps.logger?.warn?.(
+            `[ship] onSessionCompleted hook failed for follower run ${completedFollower.id}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
       this.emitShipUpdated(completedFollower, `Released ${releaseTag} (coalesced).`);
       await this.postChatSummary(
         followerSession.id,
@@ -3813,7 +3842,16 @@ export class ShipRunner {
         lastError: null,
       })) ?? run;
 
-    await this.deps.sessionStore.update(session.id, { status: 'idle', phase: 'qa' });
+    await this.deps.sessionStore.update(session.id, { status: 'completed', phase: 'qa' });
+    if (this.deps.onSessionCompleted) {
+      try {
+        await this.deps.onSessionCompleted(session, completed);
+      } catch (err) {
+        this.deps.logger?.warn?.(
+          `[ship] onSessionCompleted hook failed for run ${completed.id}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
     this.emitShipUpdated(completed, `Released ${releaseTag}.`);
     await this.postChatSummary(session.id, formatReleaseMessage(completed, repo));
     await this.notifyPush(session, {

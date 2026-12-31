@@ -261,6 +261,36 @@ export function resolveMemoryMcpCommand(
 }
 
 /**
+ * Resolves the command + args to launch the built-in `agentmesh-ephemeral-db`
+ * MCP server in both compiled standalone executables and Node/tsx source runs.
+ */
+export function resolveEphemeralDbMcpCommand(
+  options: ResolveMemoryMcpCommandOptions = {},
+): McpServerSpec {
+  const execPath = options.execPath ?? process.execPath;
+  const argv1 = options.argv1 ?? process.argv[1];
+  const isSea = options.isSea ?? detectIsSea();
+  const baseName = path.basename(execPath).toLowerCase();
+  const isCompiledRunnerBinary =
+    isSea ||
+    baseName.startsWith('agentmesh-runner') ||
+    Boolean(argv1 && (argv1.includes('$bunfs') || argv1.includes('~BUN')));
+
+  const mcpFlags = ['--ephemeral-db-mcp-server'];
+
+  if (isCompiledRunnerBinary || !argv1) {
+    return { command: execPath, args: mcpFlags };
+  }
+
+  const resolvedEntry = path.resolve(argv1);
+  if (resolvedEntry.endsWith('.ts') || resolvedEntry.endsWith('.mts')) {
+    return { command: execPath, args: ['--import', 'tsx', resolvedEntry, ...mcpFlags] };
+  }
+
+  return { command: execPath, args: [resolvedEntry, ...mcpFlags] };
+}
+
+/**
  * Resolves the command + args to launch the built-in `agentmesh-skills` MCP
  * server in both compiled standalone executables and Node/tsx source runs.
  */
@@ -491,6 +521,8 @@ export interface StageMcpConfigOptions extends BuildComputerUseMcpServersOptions
    * the session has memory enabled.
    */
   memoryServer?: McpServerSpec | null;
+  /** Optional built-in `agentmesh-ephemeral-db` MCP server spec. */
+  ephemeralDbServer?: McpServerSpec | null;
   /**
    * Optional per-turn auto-trigger custom skill catalog. When non-empty, stages
    * a per-turn JSON snapshot and registers the `agentmesh-skills` MCP server.
@@ -781,6 +813,9 @@ export async function stageMcpConfigForTurn(
   }
   if (opts.memoryServer) {
     servers['agentmesh-memory'] = opts.memoryServer;
+  }
+  if (opts.ephemeralDbServer) {
+    servers['agentmesh-ephemeral-db'] = opts.ephemeralDbServer;
   }
 
   const skillCatalog = opts.skillCatalog ?? [];

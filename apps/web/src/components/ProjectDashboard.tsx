@@ -223,6 +223,12 @@ export function ProjectDashboard({
   const [securityScanEnabledDraft, setSecurityScanEnabledDraft] = useState<boolean>(
     project.securityScanEnabled ?? false,
   );
+  const [ephemeralDbEnabledDraft, setEphemeralDbEnabledDraft] = useState<boolean>(
+    project.ephemeralDbEnabled ?? false,
+  );
+  const [ephemeralDbEnvVarDraft, setEphemeralDbEnvVarDraft] = useState<string>(
+    project.ephemeralDbEnvVar ?? 'TEST_DATABASE_URL',
+  );
   const [securitySummary, setSecuritySummary] = useState<SecuritySummary | null>(null);
   const [savingIdentity, setSavingIdentity] = useState(false);
 
@@ -247,6 +253,8 @@ export function ProjectDashboard({
     setPreferredRunnerDraft(project.preferredRunner ?? null);
     setUseWorktreesDraft(project.useWorktrees ?? true);
     setSecurityScanEnabledDraft(project.securityScanEnabled ?? false);
+    setEphemeralDbEnabledDraft(project.ephemeralDbEnabled ?? false);
+    setEphemeralDbEnvVarDraft(project.ephemeralDbEnvVar ?? 'TEST_DATABASE_URL');
     setQuickRouting(normalizedPreset);
     const primary = repos.find((r) => r.isPrimary) ?? repos[0];
     setQuickRepoId(primary?.id ?? '');
@@ -577,6 +585,13 @@ export function ProjectDashboard({
   const handleSaveIdentity = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!nameDraft.trim()) return;
+    const trimmedEnvVar = ephemeralDbEnvVarDraft.trim() || 'TEST_DATABASE_URL';
+    if (ephemeralDbEnabledDraft && !/^[A-Z_][A-Z0-9_]*$/.test(trimmedEnvVar)) {
+      setTabError(
+        'Env variable name must be uppercase letters, digits, or underscores (starting with a letter or underscore).',
+      );
+      return;
+    }
     setSavingIdentity(true);
     setTabError(null);
     try {
@@ -595,6 +610,8 @@ export function ProjectDashboard({
         preferredRunner: preferredRunnerDraft,
         useWorktrees: useWorktreesDraft,
         securityScanEnabled: securityScanEnabledDraft,
+        ephemeralDbEnabled: ephemeralDbEnabledDraft,
+        ephemeralDbEnvVar: trimmedEnvVar,
       });
       await onRefreshDetail();
     } catch (err) {
@@ -1977,6 +1994,39 @@ export function ProjectDashboard({
                     </span>
                   </span>
                 </label>
+
+                <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3 text-xs">
+                  <label className="flex items-start gap-2.5">
+                    <input
+                      type="checkbox"
+                      checked={ephemeralDbEnabledDraft}
+                      onChange={(e) => setEphemeralDbEnabledDraft(e.target.checked)}
+                      className="mt-0.5 h-4 w-4 rounded border-[var(--border-subtle)]"
+                    />
+                    <span>
+                      <span className="block font-medium text-[var(--text-primary)]">
+                        Enable Ephemeral Test Postgres DB
+                      </span>
+                      <span className="block text-[11px] text-[var(--text-muted)]">
+                        Auto-provision an isolated non-prod Postgres database on non-plan turns and inject its connection string (never overwrites DATABASE_URL).
+                      </span>
+                    </span>
+                  </label>
+                  {ephemeralDbEnabledDraft && (
+                    <label className="block pl-6 text-[11px]">
+                      <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                        Env Variable Name
+                      </span>
+                      <input
+                        type="text"
+                        value={ephemeralDbEnvVarDraft}
+                        onChange={(e) => setEphemeralDbEnvVarDraft(e.target.value)}
+                        placeholder="TEST_DATABASE_URL"
+                        className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)]"
+                      />
+                    </label>
+                  )}
+                </div>
               </form>
 
               {/* Danger Zone */}

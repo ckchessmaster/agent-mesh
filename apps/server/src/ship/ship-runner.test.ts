@@ -2784,7 +2784,7 @@ describe('ShipRunner durable state machine', () => {
     expect(completed.lastError).toBeNull();
 
     const sessionAfter = await h.sessionStore.getById(h.sessionId);
-    expect(sessionAfter?.status).toBe('idle');
+    expect(sessionAfter?.status).toBe('completed');
     expect(sessionAfter?.phase).toBe('qa');
 
     const messages = await h.sessionStore.listMessages(h.sessionId);
@@ -3155,7 +3155,7 @@ describe('ShipRunner per-repo release serialization', () => {
     expect(completedFollower?.pipelineDetails?.releasePublished).toBe(true);
 
     const followerSession = await h.sessionStore.getById(follower.sessionId);
-    expect(followerSession?.status).toBe('idle');
+    expect(followerSession?.status).toBe('completed');
     expect(followerSession?.phase).toBe('qa');
     const completionMsgs = await h.sessionStore.listMessages(follower.sessionId);
     expect(completionMsgs.some((m) => m.content.includes('v1.2.4'))).toBe(true);

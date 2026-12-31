@@ -12,6 +12,7 @@ import {
   type DashboardActiveShip,
   type DashboardActiveShipReview,
   type DashboardAnalyticsResponse,
+  type DashboardCompletedSession,
   type DashboardOverviewResponse,
   type DashboardRecentShip,
   type DashboardReadyToShipSession,
@@ -74,6 +75,7 @@ export interface DashboardAnalyticsSnapshot {
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const MAX_ATTENTION_SECURITY_FINDINGS = 25;
 const MAX_READY_TO_SHIP_SESSIONS = 10;
+const MAX_COMPLETED_SESSIONS = 10;
 
 function rangeToDays(range: AnalyticsRange): number {
   if (range === '14d') return 14;
@@ -569,6 +571,34 @@ export class DashboardService {
     const readyToShipTotal = allReadyToShip.length;
     const readyToShip = allReadyToShip.slice(0, MAX_READY_TO_SHIP_SESSIONS);
 
+    // Completed (unarchived) standard top-level sessions only — `pr_review` child
+    // sessions are excluded via `standardSessions`.
+    const allCompletedSessions: DashboardCompletedSession[] = standardSessions
+      .filter((session) => session.status === 'completed' && !session.archivedAt)
+      .map((session) => {
+        const latestShip = latestShipBySession.get(session.id);
+        const projectName = session.projectId
+          ? (projectMap.get(session.projectId)?.name ?? null)
+          : null;
+        return {
+          id: session.id,
+          title: session.title,
+          projectId: session.projectId,
+          projectName,
+          repoId: session.repoId ?? null,
+          repoName: null,
+          branchName: session.branchName ?? null,
+          prNumber: latestShip?.prNumber ?? null,
+          prUrl: latestShip?.prUrl ?? null,
+          releaseTag: latestShip?.releaseTag ?? null,
+          releaseUrl: latestShip?.releaseUrl ?? null,
+          updatedAt: session.updatedAt,
+        };
+      })
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    const completedSessionsTotal = allCompletedSessions.length;
+    const completedSessions = allCompletedSessions.slice(0, MAX_COMPLETED_SESSIONS);
+
     // Security summary & open critical/high findings only (in_progress excluded from queue)
     const securityByProject: DashboardSecurityProjectSummary[] = [];
     const attentionFindings: AttentionQueueItem[] = [];
@@ -897,6 +927,8 @@ export class DashboardService {
       activeSessions,
       readyToShip,
       readyToShipTotal,
+      completedSessions,
+      completedSessionsTotal,
       runnersAndProviders: {
         runners: runnerSummaries,
         providers: providerSummaries,
