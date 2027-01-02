@@ -121,6 +121,7 @@ export interface StagedMcpConfig {
 export const PLAN_MODE_ALLOWED_MCP_SERVERS = [
   'agentmesh-memory',
   'agentmesh-skills',
+  'agentmesh-artifacts',
 ] as const;
 
 /**
@@ -298,6 +299,17 @@ export function resolveSkillsMcpCommand(
   options: ResolveMemoryMcpCommandOptions = {},
 ): McpServerSpec {
   return resolveBuiltInMcpCommand('--skills-mcp-server', options);
+}
+
+/**
+ * Resolves the command + args to launch the built-in `agentmesh-artifacts` MCP
+ * server in both compiled standalone executables and Node/tsx source runs.
+ * Per-turn secrets (API URL + turn token) are injected via `env` by the caller.
+ */
+export function resolveArtifactsMcpCommand(
+  options: ResolveMemoryMcpCommandOptions = {},
+): McpServerSpec {
+  return resolveBuiltInMcpCommand('--artifacts-mcp-server', options);
 }
 
 /**
@@ -523,6 +535,12 @@ export interface StageMcpConfigOptions extends BuildComputerUseMcpServersOptions
   memoryServer?: McpServerSpec | null;
   /** Optional built-in `agentmesh-ephemeral-db` MCP server spec. */
   ephemeralDbServer?: McpServerSpec | null;
+  /**
+   * Optional built-in `agentmesh-artifacts` MCP server spec (with per-turn env:
+   * API URL + scoped turn token). Merged alongside the other built-ins when the
+   * turn has an artifact upload context.
+   */
+  artifactsServer?: McpServerSpec | null;
   /**
    * Optional per-turn auto-trigger custom skill catalog. When non-empty, stages
    * a per-turn JSON snapshot and registers the `agentmesh-skills` MCP server.
@@ -816,6 +834,9 @@ export async function stageMcpConfigForTurn(
   }
   if (opts.ephemeralDbServer) {
     servers['agentmesh-ephemeral-db'] = opts.ephemeralDbServer;
+  }
+  if (opts.artifactsServer) {
+    servers['agentmesh-artifacts'] = opts.artifactsServer;
   }
 
   const skillCatalog = opts.skillCatalog ?? [];
@@ -1190,6 +1211,36 @@ export function buildMemorySystemPrompt(opts: {
       'No pinned or recent memories are loaded yet; call `memory_search` when you need background context.',
     );
   }
+
+  return lines.join('\n');
+}
+
+/**
+ * Generates the concise `[AgentMesh Artifacts]` system guidance injected into the
+ * turn prompt when the built-in `agentmesh-artifacts` MCP server is staged,
+ * explaining the session vs project scope split.
+ */
+export function buildArtifactsSystemPrompt(opts: { hasProject: boolean }): string {
+  const lines = [
+    '[AgentMesh Artifacts Enabled]',
+    'You can manage artifacts through the `agentmesh-artifacts` MCP server:',
+    '- `session_artifact_upload` / `session_artifact_list` / `session_artifact_get`: session-scoped artifacts visible in this session UI only (reports, QA results, notes).',
+  ];
+
+  if (opts.hasProject) {
+    lines.push(
+      '- `project_artifact_upload` / `project_artifact_list` / `project_artifact_get`: project-scoped artifacts that persist across sessions and are readable from the project dashboard and external MCP API.',
+      '- Use session scope for turn-specific outputs; use project scope for durable documentation the whole project needs.',
+    );
+  } else {
+    lines.push(
+      '- This session is not attached to a project, so project-scoped artifact tools are unavailable; use session scope.',
+    );
+  }
+
+  lines.push(
+    'Prefer uploading a finished document via these tools over relying on passive post-turn file detection.',
+  );
 
   return lines.join('\n');
 }

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   AgyHarnessAdapter,
+  buildArtifactsSystemPrompt,
   buildComputerUseMcpServers,
   buildComputerUseSystemPrompt,
   buildPlaywrightRemoteMcpSpec,
@@ -17,6 +18,7 @@ import {
   buildAgyAcpMcpServers,
   getPlanModeAllowedMcpServers,
   memoryApiBaseUrlFromServerUrl,
+  resolveArtifactsMcpCommand,
   resolveDesktopMcpCommand,
   resolveMemoryMcpCommand,
   resolveMcpApprovalProxyCommand,
@@ -1474,5 +1476,123 @@ describe('Approval-gated custom MCP servers (approval proxy staging)', () => {
     });
     expect(tsxRun.args).toContain('--import');
     expect(tsxRun.args).toContain('--mcp-approval-proxy');
+  });
+});
+
+describe('agentmesh-artifacts MCP staging', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  async function makeTempDir(): Promise<string> {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentmesh-artifacts-mcp-'));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  it('resolves the artifacts MCP entrypoint like the other built-in servers', () => {
+    const compiled = resolveArtifactsMcpCommand({
+      execPath: '/opt/runner/agentmesh-runner',
+      argv1: '/opt/runner/agentmesh-runner',
+      isSea: true,
+    });
+    expect(compiled.command).toBe('/opt/runner/agentmesh-runner');
+    expect(compiled.args).toContain('--artifacts-mcp-server');
+
+    const tsxRun = resolveArtifactsMcpCommand({
+      execPath: process.execPath,
+      argv1: path.join(process.cwd(), 'src/index.ts'),
+      isSea: false,
+    });
+    expect(tsxRun.args).toContain('--import');
+    expect(tsxRun.args).toContain('--artifacts-mcp-server');
+  });
+
+  it('stages the artifacts server into every harness config form', async () => {
+    const stateRoot = await makeTempDir();
+    const worktree = await makeTempDir();
+
+    const artifactsServer = {
+      command: '/usr/bin/node',
+      args: ['--artifacts-mcp-server'],
+      env: {
+        AGENTMESH_ARTIFACT_API_URL: 'http://server.local:5000',
+        AGENTMESH_ARTIFACT_TURN_TOKEN: 'tok-art-1',
+        AGENTMESH_ARTIFACT_PROJECT_ID: 'proj-9',
+      },
+    };
+
+    for (const harness of ['claude', 'copilot', 'codex', 'agy'] as const) {
+      const staged = await stageMcpConfigForTurn({
+        computerUse: false,
+        harness,
+        sessionId: 'sess-art',
+        turnId: 'turn-art',
+        stateRoot,
+        worktreePath: worktree,
+        artifactsServer,
+      });
+      expect(staged.servers['agentmesh-artifacts']).toBeDefined();
+      await staged.cleanup();
+    }
+
+    // Claude config file carries the per-turn scoped env
+    const claudeStaged = await stageMcpConfigForTurn({
+      computerUse: false,
+      harness: 'claude',
+      sessionId: 'sess-art-2',
+      turnId: 'turn-art-2',
+      stateRoot,
+      worktreePath: worktree,
+      artifactsServer,
+    });
+    const claudeConfig = JSON.parse(
+      await fs.readFile(claudeStaged.claudeConfigPath!, 'utf8'),
+    ) as { mcpServers: Record<string, { env?: Record<string, string> }> };
+    expect(
+      claudeConfig.mcpServers['agentmesh-artifacts']?.env?.AGENTMESH_ARTIFACT_TURN_TOKEN,
+    ).toBe('tok-art-1');
+    await claudeStaged.cleanup();
+
+    // Nothing staged when the artifact context is absent
+    const none = await stageMcpConfigForTurn({
+      computerUse: false,
+      harness: 'claude',
+      sessionId: 'sess-art-3',
+      turnId: 'turn-art-3',
+      stateRoot,
+      worktreePath: worktree,
+    });
+    expect(none.servers).toEqual({});
+    expect(none.claudeConfigPath).toBeNull();
+  });
+
+  it('includes agentmesh-artifacts in the Plan Mode allowlist', () => {
+    expect(
+      getPlanModeAllowedMcpServers({
+        servers: {
+          'agentmesh-artifacts': { command: 'node', args: ['--artifacts-mcp-server'] },
+          playwright: { command: 'npx', args: [] },
+        },
+      }),
+    ).toEqual(['agentmesh-artifacts']);
+  });
+
+  it('builds the artifacts system prompt with and without a project', () => {
+    const withProject = buildArtifactsSystemPrompt({ hasProject: true });
+    expect(withProject).toContain('[AgentMesh Artifacts Enabled]');
+    expect(withProject).toContain('session_artifact_upload');
+    expect(withProject).toContain('project_artifact_upload');
+
+    const withoutProject = buildArtifactsSystemPrompt({ hasProject: false });
+    expect(withoutProject).toContain('not attached to a project');
+    expect(withoutProject).not.toContain('project_artifact_upload` /');
   });
 });

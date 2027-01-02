@@ -553,3 +553,59 @@ describe('StdioUpstreamClient stdin error guard', () => {
     await client.close().catch(() => undefined);
   });
 });
+describe('StreamableHttpUpstreamClient JSON-RPC request IDs', () => {
+  it('sends strictly increasing, unique IDs across initialize, listTools, and callTool', async () => {
+    const requestIds: (number | null)[] = [];
+    const methods: string[] = [];
+
+    const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        id?: number | null;
+        method?: string;
+      };
+      requestIds.push(body.id ?? null);
+      methods.push(body.method ?? '');
+
+      if (body.method === 'notifications/initialized') {
+        return new Response(null, { status: 202 });
+      }
+      const result =
+        body.method === 'tools/list'
+          ? { tools: [{ name: 'list_hosts', description: 'List hosts' }] }
+          : body.method === 'tools/call'
+            ? { content: [{ type: 'text', text: 'ok' }] }
+            : { protocolVersion: '2024-11-05', capabilities: {}, serverInfo: { name: 'upstream' } };
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id ?? null, result }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as unknown as typeof fetch;
+
+    const client = createUpstreamMcpClient(
+      {
+        transport: 'http',
+        url: 'https://mcp.example.test/mcp',
+        headers: { authorization: 'Bearer upstream-key' },
+      },
+      fetchImpl,
+    );
+
+    await client.initialize();
+    await client.listTools();
+    await client.callTool('list_hosts', {});
+    await client.callTool('list_hosts', {});
+
+    // initialize -> notifications/initialized -> tools/list -> tools/call x2
+    expect(methods).toEqual([
+      'initialize',
+      'notifications/initialized',
+      'tools/list',
+      'tools/call',
+      'tools/call',
+    ]);
+    const numericIds = requestIds.filter((id): id is number => id !== null);
+    expect(numericIds).toEqual([1, 2, 3, 4]);
+    expect(new Set(numericIds).size).toBe(numericIds.length);
+    await client.close();
+  });
+});

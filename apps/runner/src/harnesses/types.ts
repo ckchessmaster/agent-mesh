@@ -80,6 +80,12 @@ export interface HarnessParserContext {
   request: HarnessTurnRequest;
   emit: TurnEventCallback;
   messageId: string;
+  /**
+   * Optional sink for non-fatal diagnostics discovered while parsing the
+   * harness output stream (e.g. MCP server init failures, empty MCP tool
+   * results). The harness executor forwards these to the runner log.
+   */
+  onWarning?: (message: string) => void;
 }
 
 export interface HarnessCustomExecuteContext {

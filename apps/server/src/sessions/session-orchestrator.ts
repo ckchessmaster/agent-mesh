@@ -2945,6 +2945,42 @@ export class SessionOrchestrator {
           }
         }
 
+        // Per-turn artifact upload context for the built-in `agentmesh-artifacts`
+        // MCP server: session-scoped uploads always, project-scoped uploads when
+        // the session has a project. Reuses the memory turn token when present.
+        let artifactContext:
+          | {
+              enabled: boolean;
+              projectId: string | null;
+              apiBaseUrl: string | null;
+              turnToken: string | null;
+            }
+          | null = null;
+        if (this.deps.memoryTurnTokenSecret) {
+          const artifactTurnToken =
+            memoryContext?.turnToken ??
+            createMemoryTurnToken(
+              this.deps.memoryTurnTokenSecret,
+              {
+                sessionId: session.id,
+                projectId: session.projectId ?? null,
+                turnId: work.turnId,
+              },
+              {
+                nowMs: now.getTime(),
+                ...(this.deps.memoryTurnTokenTtlMs !== undefined
+                  ? { ttlMs: this.deps.memoryTurnTokenTtlMs }
+                  : {}),
+              },
+            );
+          artifactContext = {
+            enabled: true,
+            projectId: session.projectId ?? null,
+            apiBaseUrl: memoryContext?.apiBaseUrl ?? null,
+            turnToken: artifactTurnToken,
+          };
+        }
+
         try {
           result = await this.deps.runnerDispatcher.dispatchTurn(
             {
@@ -3003,6 +3039,7 @@ export class SessionOrchestrator {
               projectContext,
               memoryContext,
               ...(ephemeralDbContext ? { ephemeralDbContext } : {}),
+              ...(artifactContext ? { artifactContext } : {}),
               ...(ephemeralDbEnv ? { ephemeralDbEnv } : {}),
               skillContext,
               ...(mcpServers.length > 0 ? { mcpServers } : {}),

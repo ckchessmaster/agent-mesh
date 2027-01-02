@@ -86,6 +86,37 @@ function contextWindowFromRecord(rec: JsonRecord | null): number | null {
 }
 
 /**
+ * True when `ANTHROPIC_BASE_URL` points at an official Anthropic host (or is
+ * unset, which defaults to `api.anthropic.com`). Custom endpoints (PolyStrata
+ * proxies, OpenRouter, `spence-ai`/`aip`, any other hostname) return false.
+ */
+export function isAnthropicOfficialBaseUrl(baseUrl: string | undefined): boolean {
+  const trimmed = baseUrl?.trim();
+  if (!trimmed) return true;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase();
+  return host === 'anthropic.com' || host === 'api.anthropic.com' || host.endsWith('.anthropic.com');
+}
+
+/**
+ * True when a tool result carries no usable output (undefined/null, blank
+ * string, or empty array). Used to warn when an `mcp__*` call "succeeds" but
+ * never actually executed — the silent-empty failure mode seen on
+ * non-Anthropic backends with deferred tool search enabled.
+ */
+export function isEmptyToolOutput(output: unknown): boolean {
+  if (output === undefined || output === null) return true;
+  if (typeof output === 'string') return output.trim() === '';
+  if (Array.isArray(output)) return output.length === 0;
+  return false;
+}
+
+/**
  * Claude Code CLI harness adapter (`claude -p --output-format stream-json --verbose`).
  * Also supports custom `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN`/`ANTHROPIC_API_KEY`
  * to target on-prem `spence-ai` / `aip` proxy (e.g. Qwen) or OpenRouter.
@@ -196,6 +227,17 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
       env.ANTHROPIC_API_KEY = fallbackApiKey;
     }
 
+    // Claude Code CLI defers large MCP tool catalogs behind `ToolSearch` unless
+    // ENABLE_TOOL_SEARCH=false. Non-Anthropic backends (PolyStrata / llama.cpp
+    // proxies, OpenRouter, `spence-ai`/`aip`) do not reliably implement the
+    // deferred `tool_reference` flow, so `tools/call` for deferred MCP tools
+    // silently never executes. Default it off for custom base URLs (full schemas
+    // go into every prompt instead); an explicit ENABLE_TOOL_SEARCH from
+    // `request.env` or `baseEnv` always wins.
+    if (env.ENABLE_TOOL_SEARCH === undefined && !isAnthropicOfficialBaseUrl(env.ANTHROPIC_BASE_URL)) {
+      env.ENABLE_TOOL_SEARCH = 'false';
+    }
+
     // Claude Code refuses --dangerously-skip-permissions under uid 0 unless it believes it is
     // already inside a sandbox; the runner container runs as root by design.
     const isRootUser = typeof process.getuid === 'function' && process.getuid() === 0;
@@ -250,7 +292,7 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
   }
 
   createOutputParser(ctx: HarnessParserContext): HarnessOutputParser {
-    const { request, emit, messageId } = ctx;
+    const { request, emit, messageId, onWarning } = ctx;
     let currentStepChunks: string[] = [];
     const completedSteps: string[] = [];
     let postToolSteps: string[] = [];
@@ -377,6 +419,14 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
         'tool';
       const isError = block.is_error === true || block.status === 'failed';
       const output = block.content ?? block.output ?? block.result;
+      // Warn (without failing the turn) when an MCP tool "succeeds" but returns
+      // nothing — the silent-empty failure mode of deferred tool search on
+      // non-Anthropic backends.
+      if (!isError && toolName.startsWith('mcp__') && isEmptyToolOutput(output)) {
+        onWarning?.(
+          `MCP tool "${toolName}" (${toolCallId}) returned an empty result`,
+        );
+      }
       const errorText = isError
         ? typeof output === 'string'
           ? output
@@ -431,6 +481,19 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
         }
 
         if (type === 'system') {
+          // Surface MCP server connection problems reported on `system/init`
+          // instead of letting them fail silently mid-turn.
+          if (asString(root.subtype) === 'init' && Array.isArray(root.mcp_servers)) {
+            for (const entry of root.mcp_servers) {
+              const rec = asRecord(entry);
+              if (!rec) continue;
+              const name = asString(rec.name);
+              const status = asString(rec.status);
+              if (name && status && status !== 'connected') {
+                onWarning?.(`Claude CLI MCP server "${name}" status: ${status}`);
+              }
+            }
+          }
           return;
         }
 

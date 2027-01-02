@@ -50,6 +50,10 @@ import {
   RUNNER_EPHEMERAL_DB_PUBLIC_PATH,
 } from './routes/ephemeral-dbs.js';
 import {
+  registerArtifactRunnerRoutes,
+  RUNNER_ARTIFACTS_PUBLIC_PATH,
+} from './routes/artifacts.js';
+import {
   DrizzleEphemeralDbStore,
   EphemeralDbReaper,
   EphemeralDbService,
@@ -517,6 +521,9 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
           ...(deps.authOptions?.publicPathPrefixes ?? DEFAULT_PUBLIC_PATHS),
           RUNNER_MEMORY_PUBLIC_PATH,
           RUNNER_EPHEMERAL_DB_PUBLIC_PATH,
+          // Runner artifact upload routes: guarded by the scoped HMAC turn
+          // token issued per dispatch_turn.
+          RUNNER_ARTIFACTS_PUBLIC_PATH,
           // Runner MCP approval-gate routes: guarded by the scoped HMAC turn
           // token issued per dispatch_turn.
           RUNNER_MCP_APPROVALS_PUBLIC_PATH,
@@ -1351,6 +1358,13 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       const s = await sessionStore.getById(sessionId);
       return s?.lastRunnerId ?? null;
     },
+    now: deps.now,
+  });
+  registerArtifactRunnerRoutes(app, {
+    sessionStore,
+    projectStore,
+    eventBus: sessionEventBus,
+    turnTokenSecret: memoryTurnTokenSecret,
     now: deps.now,
   });
   registerMcpServerRoutes(app, {

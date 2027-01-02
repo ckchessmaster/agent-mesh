@@ -263,6 +263,8 @@ const RUNNER_SECRET_ENV_KEYS = [
   // Never leak the approval turn token or config path into the upstream.
   'AGENTMESH_MCP_APPROVAL_CONFIG',
   'AGENTMESH_MEMORY_TURN_TOKEN',
+  // Never leak the artifact upload turn token into the upstream either.
+  'AGENTMESH_ARTIFACT_TURN_TOKEN',
 ] as const;
 
 /**
@@ -594,6 +596,9 @@ class StreamableHttpUpstreamClient implements UpstreamMcpClient {
 
   async initialize(): Promise<void> {
     if (this.initialized) return;
+    // Strictly monotonic, distinct request IDs across initialize -> listTools ->
+    // callTool: reusing IDs (hardcoded 1/2 colliding with the first callTool
+    // IDs) can desync upstream servers that correlate responses by request ID.
     const response = await this.send(
       'initialize',
       {
@@ -601,7 +606,7 @@ class StreamableHttpUpstreamClient implements UpstreamMcpClient {
         capabilities: {},
         clientInfo: MCP_CLIENT_INFO,
       },
-      1,
+      this.nextId++,
       UPSTREAM_LIST_TIMEOUT_MS,
     );
     if (response?.error) {
@@ -612,7 +617,7 @@ class StreamableHttpUpstreamClient implements UpstreamMcpClient {
   }
 
   async listTools(): Promise<UpstreamToolDefinition[]> {
-    const response = await this.send('tools/list', {}, 2, UPSTREAM_LIST_TIMEOUT_MS);
+    const response = await this.send('tools/list', {}, this.nextId++, UPSTREAM_LIST_TIMEOUT_MS);
     if (response?.error) {
       throw new UpstreamError(`tools/list failed: ${response.error.message ?? 'unknown'}`);
     }
