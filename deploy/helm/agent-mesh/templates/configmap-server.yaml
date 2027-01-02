@@ -94,20 +94,40 @@ data:
   {{- if .Values.server.config.vapid.subject }}
   VAPID_SUBJECT: {{ .Values.server.config.vapid.subject | quote }}
   {{- end }}
+  {{- $ephemeralClusterName := include "agent-mesh.ephemeralDbClusterName" . }}
+  {{- $ephemeralExtDnsHost := include "agent-mesh.ephemeralDbLanExternalDnsHost" . }}
+  {{- $ephemeralUsesLanDiscovery := include "agent-mesh.ephemeralDbUsesLanDiscovery" . }}
   {{- with .Values.server.config.ephemeralDb }}
+  {{- $inClusterPort := .inClusterPort | default 5432 }}
   {{- if .allowedHosts }}
   EPHEMERAL_PG_ALLOWED_HOSTS: {{ .allowedHosts | quote }}
+  {{- else if $.Values.ephemeralDb.enabled }}
+  EPHEMERAL_PG_ALLOWED_HOSTS: {{ printf "%s-rw.%s.svc.cluster.local:%v,%s-rw.%s:%v" $ephemeralClusterName $.Release.Namespace $inClusterPort $ephemeralClusterName $.Release.Namespace $inClusterPort | quote }}
   {{- end }}
   {{- if .inClusterHost }}
   EPHEMERAL_PG_IN_CLUSTER_HOST: {{ .inClusterHost | quote }}
+  {{- else if $.Values.ephemeralDb.enabled }}
+  EPHEMERAL_PG_IN_CLUSTER_HOST: {{ printf "%s-rw.%s.svc.cluster.local" $ephemeralClusterName $.Release.Namespace | quote }}
   {{- end }}
-  EPHEMERAL_PG_IN_CLUSTER_PORT: {{ .inClusterPort | default 5432 | quote }}
+  EPHEMERAL_PG_IN_CLUSTER_PORT: {{ $inClusterPort | quote }}
   EPHEMERAL_PG_IN_CLUSTER_SSLMODE: {{ .inClusterSslmode | default "require" | quote }}
   {{- if .lanHost }}
   EPHEMERAL_PG_LAN_HOST: {{ .lanHost | quote }}
+  {{- else if $ephemeralExtDnsHost }}
+  EPHEMERAL_PG_LAN_HOST: {{ $ephemeralExtDnsHost | quote }}
   {{- end }}
-  EPHEMERAL_PG_LAN_PORT: {{ .lanPort | default 5432 | quote }}
+  {{- if .lanPort }}
+  EPHEMERAL_PG_LAN_PORT: {{ .lanPort | quote }}
+  {{- else if and $.Values.ephemeralDb.enabled $.Values.ephemeralDb.lan.enabled $.Values.ephemeralDb.lan.port }}
+  EPHEMERAL_PG_LAN_PORT: {{ $.Values.ephemeralDb.lan.port | quote }}
+  {{- else }}
+  EPHEMERAL_PG_LAN_PORT: "5432"
+  {{- end }}
   EPHEMERAL_PG_LAN_SSLMODE: {{ .lanSslmode | default "require" | quote }}
+  {{- if eq $ephemeralUsesLanDiscovery "true" }}
+  EPHEMERAL_PG_LAN_SERVICE_NAME: {{ printf "%s-lan" $ephemeralClusterName | quote }}
+  EPHEMERAL_PG_LAN_SERVICE_NAMESPACE: {{ $.Release.Namespace | quote }}
+  {{- end }}
   EPHEMERAL_DB_DEFAULT_TTL_MINUTES: {{ .defaultTtlMinutes | default 60 | quote }}
   EPHEMERAL_DB_MAX_TTL_MINUTES: {{ .maxTtlMinutes | default 240 | quote }}
   EPHEMERAL_DB_SESSION_IDLE_TTL_MINUTES: {{ .sessionIdleTtlMinutes | default 1440 | quote }}

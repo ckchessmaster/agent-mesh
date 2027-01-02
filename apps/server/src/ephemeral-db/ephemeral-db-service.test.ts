@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { resolveEphemeralPgAdminUrl } from '../config.js';
 import {
   assertValidDbName,
   assertValidRoleName,
@@ -6,6 +7,7 @@ import {
   EphemeralDbReaper,
   EphemeralDbService,
   InMemoryEphemeralDbStore,
+  normalizeK8sHostname,
   sanitizePgError,
   type EphemeralDbAdminClient,
   type EphemeralDbAdminDriver,
@@ -443,5 +445,177 @@ describe('EphemeralDbService provisioning, endpoint routing & reaper', () => {
     // Drop via preloaded list (even if querying by sessionId returns empty)
     await svc.dropSessionLeases('sess-del', preloaded);
     expect((await store.getById(created.leaseId))?.status).toBe('dropped');
+  });
+});
+
+describe('Zero-copy CNPG host, secret & LAN discovery behavior', () => {
+  it('rejects control-plane DATABASE_URL collisions across short and FQDN K8s hostnames', () => {
+    const fake = createFakeDriver();
+    expect(normalizeK8sHostname('CNPG-Services-RW.databases.svc.cluster.local.')).toBe(
+      'cnpg-services-rw.databases',
+    );
+    const svc = new EphemeralDbService({
+      config: baseConfig({
+        adminUrl: 'postgresql://prov:pw@cnpg-services-rw.databases:5432/ephemeral_admin',
+        controlPlaneDatabaseUrl:
+          'postgresql://agentmesh:prod@cnpg-services-rw.databases.svc.cluster.local:5432/agentmesh',
+        allowedHosts: ['cnpg-services-rw.databases:5432'],
+      }),
+      store: new InMemoryEphemeralDbStore(),
+      driver: fake.driver,
+    });
+    expect(() => svc.assertSafeTarget()).toThrow(/control-plane DATABASE_URL/);
+  });
+
+  it('allows CNPG short-form adminUrl when explicitly listed in allowedHosts', () => {
+    const fake = createFakeDriver();
+    const svc = new EphemeralDbService({
+      config: baseConfig({
+        adminUrl: 'postgresql://prov:pw@agent-mesh-ephemeral-pg-rw.agent-mesh:5432/ephemeral_admin',
+        allowedHosts: [
+          'agent-mesh-ephemeral-pg-rw.agent-mesh.svc.cluster.local:5432',
+          'agent-mesh-ephemeral-pg-rw.agent-mesh:5432',
+        ],
+      }),
+      store: new InMemoryEphemeralDbStore(),
+      driver: fake.driver,
+    });
+    expect(() => svc.assertSafeTarget()).not.toThrow();
+  });
+
+  it('uses lanHostResolver for LAN runners and bypasses it when static lanHost is set', async () => {
+    const fake = createFakeDriver();
+    const resolver = vi.fn(async () => '192.168.1.77');
+    const svc = new EphemeralDbService({
+      config: baseConfig({
+        lanHost: undefined,
+        lanServiceName: 'agent-mesh-ephemeral-pg-lan',
+        lanServiceNamespace: 'agent-mesh',
+      }),
+      store: new InMemoryEphemeralDbStore(),
+      driver: fake.driver,
+      lanHostResolver: resolver,
+    });
+
+    const created = await svc.create({ runnerId: 'local-runner' });
+    expect(created.endpointType).toBe('lan');
+    expect(created.host).toBe('192.168.1.77');
+    expect(created.databaseUrl).toContain('@192.168.1.77:5432/');
+    expect(resolver).toHaveBeenCalledTimes(1);
+
+    const staticResolver = vi.fn(async () => '192.168.1.88');
+    const staticSvc = new EphemeralDbService({
+      config: baseConfig({ lanHost: 'pg-test.lan.local' }),
+      store: new InMemoryEphemeralDbStore(),
+      driver: fake.driver,
+      lanHostResolver: staticResolver,
+    });
+    const staticCreated = await staticSvc.create({ runnerId: 'local-runner' });
+    expect(staticCreated.host).toBe('pg-test.lan.local');
+    expect(staticResolver).not.toHaveBeenCalled();
+  });
+
+  it('fails closed with 503 before DDL when LAN discovery fails while in_cluster keeps working', async () => {
+    const fake = createFakeDriver();
+    const store = new InMemoryEphemeralDbStore();
+    const svc = new EphemeralDbService({
+      config: baseConfig({
+        lanHost: undefined,
+        lanServiceName: 'agent-mesh-ephemeral-pg-lan',
+        lanServiceNamespace: 'agent-mesh',
+      }),
+      store,
+      driver: fake.driver,
+      runnerLookup: {
+        listRunners: () => [{ runnerId: 'pooled-1', role: 'pooled' }],
+      },
+      lanHostResolver: vi.fn(async () => {
+        throw new Error('Service "agent-mesh/agent-mesh-ephemeral-pg-lan" has no LoadBalancer IP');
+      }),
+    });
+
+    await expect(svc.create({ runnerId: 'local-1' })).rejects.toMatchObject({
+      code: 'not_configured',
+      statusCode: 503,
+    });
+    // Zero DBs/roles created when LAN resolution fails
+    expect(fake.databases.size).toBe(0);
+    expect(fake.roles.size).toBe(0);
+    expect(await store.countActive()).toBe(0);
+
+    // Status stays healthy with lan.host = null and error populated
+    const status = await svc.getStatus();
+    expect(status.configured).toBe(true);
+    expect(status.reachable).toBe(true);
+    expect(status.endpoints.lan.host).toBeNull();
+    expect(status.endpoints.lan.error).toMatch(/no LoadBalancer IP/i);
+
+    // Pooled in-cluster runners continue succeeding
+    const pooled = await svc.create({ runnerId: 'pooled-1' });
+    expect(pooled.endpointType).toBe('in_cluster');
+    expect(pooled.host).toBe('ephemeral-pg-rw.test.svc.cluster.local');
+  });
+
+  it('preserves legacy fallback when neither lanHost nor lanHostResolver is configured', async () => {
+    const fake = createFakeDriver();
+    const svc = new EphemeralDbService({
+      config: baseConfig({
+        lanHost: undefined,
+        lanServiceName: undefined,
+      }),
+      store: new InMemoryEphemeralDbStore(),
+      driver: fake.driver,
+    });
+    const created = await svc.create({ runnerId: 'local-1' });
+    expect(created.host).toBe('ephemeral-pg-rw.test.svc.cluster.local');
+  });
+
+  it('rejects a resolved endpoint that collides with control-plane DATABASE_URL', async () => {
+    const fake = createFakeDriver();
+    const svc = new EphemeralDbService({
+      config: baseConfig({
+        lanHost: undefined,
+        lanServiceName: 'ephemeral-pg-lan',
+        lanPort: 5432,
+      }),
+      store: new InMemoryEphemeralDbStore(),
+      driver: fake.driver,
+      lanHostResolver: async () => 'cnpg-services-rw.databases',
+    });
+    await expect(svc.create({ runnerId: 'local-1' })).rejects.toMatchObject({
+      code: 'unsafe_target',
+      statusCode: 403,
+    });
+    expect(fake.databases.size).toBe(0);
+    expect(fake.roles.size).toBe(0);
+  });
+
+  it('prefers explicit EPHEMERAL_PG_ADMIN_URL and appends sslmode to CNPG fallback URI', () => {
+    expect(
+      resolveEphemeralPgAdminUrl(
+        'postgresql://explicit:pw@host:5432/db?sslmode=disable',
+        'postgresql://cnpg:pw@cluster-rw.ns:5432/ephemeral_admin',
+        'require',
+      ),
+    ).toBe('postgresql://explicit:pw@host:5432/db?sslmode=disable');
+
+    expect(
+      resolveEphemeralPgAdminUrl(
+        undefined,
+        'postgresql://cnpg:pw@cluster-rw.ns:5432/ephemeral_admin',
+        'require',
+      ),
+    ).toBe('postgresql://cnpg:pw@cluster-rw.ns:5432/ephemeral_admin?sslmode=require');
+
+    expect(
+      resolveEphemeralPgAdminUrl(
+        undefined,
+        'postgresql://cnpg:pw@cluster-rw.ns:5432/ephemeral_admin?sslmode=verify-full',
+        'require',
+      ),
+    ).toBe('postgresql://cnpg:pw@cluster-rw.ns:5432/ephemeral_admin?sslmode=verify-full');
+
+    expect(resolveEphemeralPgAdminUrl(undefined, 'not-a-url', 'require')).toBe('not-a-url');
+    expect(resolveEphemeralPgAdminUrl(undefined, undefined, 'require')).toBeUndefined();
   });
 });

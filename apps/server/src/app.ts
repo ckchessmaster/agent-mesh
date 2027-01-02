@@ -742,6 +742,8 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
         inClusterPort: config.ephemeralPgInClusterPort,
         inClusterSslmode: config.ephemeralPgInClusterSslmode,
         lanHost: config.ephemeralPgLanHost,
+        lanServiceName: config.ephemeralPgLanServiceName,
+        lanServiceNamespace: config.ephemeralPgLanServiceNamespace,
         lanPort: config.ephemeralPgLanPort,
         lanSslmode: config.ephemeralPgLanSslmode,
         defaultTtlMinutes: config.ephemeralDbDefaultTtlMinutes,

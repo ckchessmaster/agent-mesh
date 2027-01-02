@@ -51,6 +51,51 @@ app.kubernetes.io/name: {{ include "agent-mesh.name" . }}
 {{- printf "%s-runner" (include "agent-mesh.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
+{{- define "agent-mesh.serverServiceAccountName" -}}
+{{- printf "%s-server" (include "agent-mesh.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "agent-mesh.ephemeralDbClusterName" -}}
+{{- .Values.ephemeralDb.clusterName | default (printf "%s-ephemeral-pg" (include "agent-mesh.fullname" .)) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "agent-mesh.ephemeralDbLanExternalDnsHost" -}}
+{{- $host := "" -}}
+{{- if and .Values.ephemeralDb .Values.ephemeralDb.lan .Values.ephemeralDb.lan.annotations -}}
+{{- if hasKey .Values.ephemeralDb.lan.annotations "external-dns.alpha.kubernetes.io/hostname" -}}
+{{- $raw := toString (index .Values.ephemeralDb.lan.annotations "external-dns.alpha.kubernetes.io/hostname") -}}
+{{- range (splitList "," $raw) -}}
+{{- $candidate := trim . -}}
+{{- if and (not $host) $candidate -}}
+{{- $host = $candidate -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $host -}}
+{{- end -}}
+
+{{- define "agent-mesh.ephemeralDbUsesLanDiscovery" -}}
+{{- $svcType := "LoadBalancer" -}}
+{{- if and .Values.ephemeralDb .Values.ephemeralDb.lan .Values.ephemeralDb.lan.serviceType -}}
+{{- $svcType = .Values.ephemeralDb.lan.serviceType -}}
+{{- end -}}
+{{- $staticLanHost := "" -}}
+{{- if and .Values.server .Values.server.config .Values.server.config.ephemeralDb .Values.server.config.ephemeralDb.lanHost -}}
+{{- $staticLanHost = trim (toString .Values.server.config.ephemeralDb.lanHost) -}}
+{{- end -}}
+{{- $extDnsHost := include "agent-mesh.ephemeralDbLanExternalDnsHost" . -}}
+{{- if and .Values.ephemeralDb .Values.ephemeralDb.enabled .Values.ephemeralDb.lan .Values.ephemeralDb.lan.enabled (eq $svcType "LoadBalancer") (not $staticLanHost) (not $extDnsHost) -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{- define "agent-mesh.ephemeralDbUsesCnpgSecret" -}}
+{{- if and .Values.ephemeralDb .Values.ephemeralDb.enabled (not .Values.ephemeralDb.secretName) -}}
+true
+{{- end -}}
+{{- end -}}
+
 {{- define "agent-mesh.secretName" -}}
 {{- .Values.secrets.existingSecret | default "agent-mesh-secrets" -}}
 {{- end -}}

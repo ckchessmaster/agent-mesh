@@ -54,3 +54,31 @@ down first:
   kubectl -n {{ .Release.Namespace }} scale deploy/{{ include "agent-mesh.runnerName" . }} --replicas={{ .Values.runner.replicas }}
 {{- end }}
 {{- end }}
+{{- if .Values.ephemeralDb.enabled }}
+{{- $ephCluster := include "agent-mesh.ephemeralDbClusterName" . }}
+{{- $ephPort := .Values.server.config.ephemeralDb.inClusterPort | default 5432 }}
+
+Ephemeral test Postgres cluster (CloudNativePG):
+  Cluster: {{ $ephCluster }}
+  In-cluster host: {{ .Values.server.config.ephemeralDb.inClusterHost | default (printf "%s-rw.%s.svc.cluster.local" $ephCluster .Release.Namespace) }}:{{ $ephPort }}
+  {{- if .Values.server.config.ephemeralDb.allowedHosts }}
+  Allowed hosts (explicit override): {{ .Values.server.config.ephemeralDb.allowedHosts }}
+  {{- else }}
+  Allowed hosts (auto-derived): {{ printf "%s-rw.%s.svc.cluster.local:%v,%s-rw.%s:%v" $ephCluster .Release.Namespace $ephPort $ephCluster .Release.Namespace $ephPort }}
+  {{- end }}
+  {{- if eq (include "agent-mesh.ephemeralDbUsesLanDiscovery" .) "true" }}
+  LAN endpoint: auto-discovered at runtime from Service "{{ $ephCluster }}-lan" (.status.loadBalancer.ingress[0]).
+  {{- else if .Values.server.config.ephemeralDb.lanHost }}
+  LAN endpoint (explicit): {{ .Values.server.config.ephemeralDb.lanHost }}
+  {{- else if (include "agent-mesh.ephemeralDbLanExternalDnsHost" .) }}
+  LAN endpoint (ExternalDNS): {{ include "agent-mesh.ephemeralDbLanExternalDnsHost" . }}
+  {{- end }}
+  {{- if .Values.ephemeralDb.lan.enabled }}
+  NEVER expose port {{ .Values.ephemeralDb.lan.port | default 5432 }} via public Ingress, Cloudflare Tunnel, or WAN port-forwarding.
+  {{- end }}
+  {{- if eq (include "agent-mesh.ephemeralDbUsesCnpgSecret" .) "true" }}
+  First-install note: EPHEMERAL_PG_CNPG_ADMIN_URL is mounted as optional from Secret "{{ $ephCluster }}-app".
+  If the server pod booted before CNPG finished creating "{{ $ephCluster }}-app", run once ready:
+    kubectl -n {{ .Release.Namespace }} rollout restart deploy/{{ include "agent-mesh.serverServiceName" . }}
+  {{- end }}
+{{- end }}

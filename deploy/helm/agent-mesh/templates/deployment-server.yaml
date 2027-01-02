@@ -20,7 +20,12 @@ spec:
         {{- include "agent-mesh.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: server
     spec:
+      {{- if eq (include "agent-mesh.ephemeralDbUsesLanDiscovery" .) "true" }}
+      serviceAccountName: {{ include "agent-mesh.serverServiceAccountName" . }}
+      automountServiceAccountToken: true
+      {{- else }}
       automountServiceAccountToken: false
+      {{- end }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -108,6 +113,14 @@ spec:
                   name: {{ include "agent-mesh.secretName" . }}
                   key: EPHEMERAL_PG_ADMIN_URL
                   optional: true
+            {{- if eq (include "agent-mesh.ephemeralDbUsesCnpgSecret" .) "true" }}
+            - name: EPHEMERAL_PG_CNPG_ADMIN_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ printf "%s-app" (include "agent-mesh.ephemeralDbClusterName" .) }}
+                  key: uri
+                  optional: true
+            {{- end }}
             {{- range $name, $value := .Values.server.env }}
             - name: {{ $name }}
               value: {{ $value | quote }}

@@ -21,9 +21,16 @@ export {
   EphemeralDbService,
   escapePgIdent,
   escapePgLiteral,
+  normalizeK8sHostname,
   parseHostPort,
   sanitizePgError,
 } from './ephemeral-db-service.js';
+export { K8sServiceEndpointResolver } from './k8s-service-lookup.js';
+export type {
+  K8sServiceHttpGetter,
+  K8sServiceHttpResponse,
+  K8sServiceLookupOptions,
+} from './k8s-service-lookup.js';
 export type {
   CreatedEphemeralDbResult,
   DropEphemeralDbResult,

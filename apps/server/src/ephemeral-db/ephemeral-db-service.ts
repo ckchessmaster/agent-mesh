@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import pg from 'pg';
 import type { EphemeralDbEndpointType } from '../db/schema.js';
 import type { EphemeralDbLeaseDto, EphemeralDbStore } from './ephemeral-db-store.js';
+import { K8sServiceEndpointResolver } from './k8s-service-lookup.js';
 
 const { Pool, Client } = pg;
 
@@ -45,6 +46,8 @@ export interface EphemeralDbConfig {
   inClusterPort: number;
   inClusterSslmode: string;
   lanHost?: string;
+  lanServiceName?: string;
+  lanServiceNamespace?: string;
   lanPort: number;
   lanSslmode: string;
   defaultTtlMinutes: number;
@@ -97,7 +100,7 @@ export interface EphemeralDbStatusResult {
   lastReapAt: string | null;
   endpoints: {
     inCluster: { host: string | null; port: number; sslMode: string };
-    lan: { host: string | null; port: number; sslMode: string };
+    lan: { host: string | null; port: number; sslMode: string; error?: string };
   };
   error?: string;
 }
@@ -158,6 +161,20 @@ export function parseHostPort(rawUrl: string): { host: string; port: number; hos
   const hostname = parsed.hostname.toLowerCase();
   const port = parsed.port ? Number(parsed.port) : 5432;
   return { hostname, port, host: `${hostname}:${port}` };
+}
+
+/**
+ * Normalizes Kubernetes service DNS names so short CNPG URIs
+ * (`svc.ns`) and FQDNs (`svc.ns.svc.cluster.local`) compare equal
+ * during control-plane DATABASE_URL collision checks.
+ */
+export function normalizeK8sHostname(hostname: string): string {
+  return hostname
+    .trim()
+    .toLowerCase()
+    .replace(/\.$/, '')
+    .replace(/\.svc\.cluster\.local$/, '')
+    .replace(/\.svc$/, '');
 }
 
 export function escapePgIdent(ident: string): string {
@@ -249,12 +266,14 @@ export interface EphemeralDbServiceDeps {
   store: EphemeralDbStore;
   runnerLookup?: EphemeralDbRunnerLookup;
   driver?: EphemeralDbAdminDriver;
+  lanHostResolver?: () => Promise<string>;
   logger?: EphemeralDbLogger;
   now?: () => Date;
 }
 
 export class EphemeralDbService {
   private readonly driver: EphemeralDbAdminDriver | null;
+  private readonly lanHostResolver: (() => Promise<string>) | null;
   private readonly getNow: () => Date;
   private readonly sessionCreds = new Map<string, CachedSessionCredential>();
   private lastReapAt: string | null = null;
@@ -268,6 +287,19 @@ export class EphemeralDbService {
       this.driver = createPgAdminDriver(deps.config.adminUrl);
     } else {
       this.driver = null;
+    }
+
+    if (deps.lanHostResolver) {
+      this.lanHostResolver = deps.lanHostResolver;
+    } else if (!deps.config.lanHost && deps.config.lanServiceName) {
+      const resolver = new K8sServiceEndpointResolver({
+        serviceName: deps.config.lanServiceName,
+        namespace: deps.config.lanServiceNamespace,
+        now: () => this.getNow().getTime(),
+      });
+      this.lanHostResolver = () => resolver.resolve();
+    } else {
+      this.lanHostResolver = null;
     }
   }
 
@@ -335,7 +367,10 @@ export class EphemeralDbService {
     if (controlPlaneDatabaseUrl) {
       try {
         const prod = parseHostPort(controlPlaneDatabaseUrl);
-        if (prod.host === target.host) {
+        if (
+          normalizeK8sHostname(prod.hostname) === normalizeK8sHostname(target.hostname) &&
+          prod.port === target.port
+        ) {
           throw new EphemeralDbError(
             'unsafe_target',
             `Refusing to run ephemeral DB DDL against control-plane DATABASE_URL host "${target.host}".`,
@@ -345,6 +380,26 @@ export class EphemeralDbService {
       } catch (err) {
         if (err instanceof EphemeralDbError) throw err;
       }
+    }
+  }
+
+  private assertEndpointNotControlPlane(endpoint: { host: string; port: number }): void {
+    const { controlPlaneDatabaseUrl } = this.deps.config;
+    if (!controlPlaneDatabaseUrl) return;
+    try {
+      const prod = parseHostPort(controlPlaneDatabaseUrl);
+      if (
+        normalizeK8sHostname(prod.hostname) === normalizeK8sHostname(endpoint.host) &&
+        prod.port === endpoint.port
+      ) {
+        throw new EphemeralDbError(
+          'unsafe_target',
+          `Refusing to issue ephemeral DB connection string matching control-plane DATABASE_URL host "${endpoint.host}:${endpoint.port}".`,
+          403,
+        );
+      }
+    } catch (err) {
+      if (err instanceof EphemeralDbError) throw err;
     }
   }
 
@@ -382,12 +437,46 @@ export class EphemeralDbService {
         sslMode: cfg.inClusterSslmode,
       };
     }
-    const lanHost = cfg.lanHost ?? cfg.inClusterHost ?? adminHostname;
+    const lanHost = cfg.lanHost ?? (this.lanHostResolver ? '' : (cfg.inClusterHost ?? adminHostname));
     return {
       host: lanHost,
       port: cfg.lanPort,
       sslMode: cfg.lanSslmode,
     };
+  }
+
+  async resolveEndpointDetails(endpointType: EphemeralDbEndpointType): Promise<{
+    host: string;
+    port: number;
+    sslMode: string;
+  }> {
+    const cfg = this.deps.config;
+    if (endpointType === 'in_cluster' || cfg.lanHost || !this.lanHostResolver) {
+      return this.getEndpointDetails(endpointType);
+    }
+
+    const svcLabel = cfg.lanServiceNamespace
+      ? `${cfg.lanServiceNamespace}/${cfg.lanServiceName ?? 'lan'}`
+      : cfg.lanServiceName ?? 'lan';
+
+    try {
+      const host = (await this.lanHostResolver()).trim();
+      if (!host) {
+        throw new Error(`Resolved LAN endpoint for Service "${svcLabel}" is empty.`);
+      }
+      return {
+        host,
+        port: cfg.lanPort,
+        sslMode: cfg.lanSslmode,
+      };
+    } catch (err) {
+      const detail = sanitizePgError(err);
+      throw new EphemeralDbError(
+        'not_configured',
+        `Ephemeral DB LAN endpoint unavailable: ${detail} Wait for LoadBalancer IP assignment on Service "${svcLabel}" or set server.config.ephemeralDb.lanHost.`,
+        503,
+      );
+    }
   }
 
   async create(input: CreateEphemeralDbInput = {}): Promise<CreatedEphemeralDbResult> {
@@ -398,7 +487,8 @@ export class EphemeralDbService {
     const sessionId = input.sessionId ?? null;
     const projectId = input.projectId ?? null;
     const endpointType = this.resolveEndpointType(input.runnerId);
-    const endpoint = this.getEndpointDetails(endpointType);
+    const endpoint = await this.resolveEndpointDetails(endpointType);
+    this.assertEndpointNotControlPlane(endpoint);
 
     // Reuse cached session credential if present and still active
     if (sessionId && !input.forceNew) {
@@ -761,7 +851,16 @@ export class EphemeralDbService {
     const cfg = this.deps.config;
     const isRestricted = options.allowedProjectIds !== null && options.allowedProjectIds !== undefined;
     const inCluster = this.getEndpointDetails('in_cluster');
-    const lan = this.getEndpointDetails('lan');
+    let lanHost: string | null = null;
+    let lanError: string | undefined;
+    if (cfg.adminUrl) {
+      try {
+        lanHost = (await this.resolveEndpointDetails('lan')).host || null;
+      } catch (err) {
+        lanHost = null;
+        lanError = sanitizePgError(err);
+      }
+    }
     const baseEndpoints = {
       inCluster: {
         host: cfg.adminUrl ? inCluster.host : null,
@@ -769,9 +868,10 @@ export class EphemeralDbService {
         sslMode: inCluster.sslMode,
       },
       lan: {
-        host: cfg.adminUrl ? lan.host : null,
-        port: lan.port,
-        sslMode: lan.sslMode,
+        host: lanHost,
+        port: cfg.lanPort,
+        sslMode: cfg.lanSslmode,
+        ...(lanError ? { error: lanError } : {}),
       },
     };
 
