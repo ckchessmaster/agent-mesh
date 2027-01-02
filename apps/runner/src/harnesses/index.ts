@@ -47,9 +47,11 @@ import {
 } from './attachments.js';
 import type { StageSkippedFile } from './attachments.js';
 import {
+  buildArtifactsSystemPrompt,
   buildComputerUseSystemPrompt,
   buildMemorySystemPrompt,
   memoryApiBaseUrlFromServerUrl,
+  resolveArtifactsMcpCommand,
   resolveEphemeralDbMcpCommand,
   resolveMemoryMcpCommand,
   stageMcpConfigForTurn,
@@ -778,6 +780,30 @@ export class HarnessTurnExecutor implements TurnExecutor {
       };
     }
 
+    const artifactContext = req.artifactContext ?? null;
+    const artifactsEnabled = Boolean(artifactContext?.enabled && artifactContext.turnToken);
+    const artifactsApiBaseUrl = artifactsEnabled
+      ? artifactContext?.apiBaseUrl?.trim() || memoryApiBaseUrlFromServerUrl(this.serverWsUrl) || null
+      : null;
+
+    const planModeTurn = !isAutopilotMode(req.mode);
+    let artifactsServerSpec: McpServerSpec | null = null;
+    if (artifactsEnabled && artifactsApiBaseUrl && artifactContext?.turnToken) {
+      const baseSpec = resolveArtifactsMcpCommand();
+      artifactsServerSpec = {
+        ...baseSpec,
+        env: {
+          ...(baseSpec.env ?? {}),
+          AGENTMESH_ARTIFACT_API_URL: artifactsApiBaseUrl,
+          AGENTMESH_ARTIFACT_TURN_TOKEN: artifactContext.turnToken,
+          AGENTMESH_ARTIFACT_PROJECT_ID: artifactContext.projectId ?? '',
+          AGENTMESH_ARTIFACT_SESSION_ID: req.sessionId,
+          AGENTMESH_ARTIFACT_TURN_ID: req.turnId,
+          AGENTMESH_ARTIFACT_PLAN_MODE: planModeTurn ? '1' : '0',
+        },
+      };
+    }
+
     const skillCatalog = req.skillContext?.skills ?? [];
     const hasAutoTriggerSkills = skillCatalog.length > 0;
 
@@ -825,6 +851,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
       computerUseEnabled ||
       memoryServerSpec ||
       ephemeralDbServerSpec ||
+      artifactsServerSpec ||
       hasAutoTriggerSkills ||
       hasCustomMcpServers
         ? await stageMcpConfigForTurn({
@@ -841,6 +868,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
             allowVisionFallback: this.allowVisionFallback,
             memoryServer: memoryServerSpec,
             ephemeralDbServer: ephemeralDbServerSpec,
+            artifactsServer: artifactsServerSpec,
             skillCatalog: hasAutoTriggerSkills ? skillCatalog : null,
             customServers: customMcpServers,
             approvalGateContext,
@@ -862,6 +890,14 @@ export class HarnessTurnExecutor implements TurnExecutor {
         ? buildMemorySystemPrompt({
             promptBlock: memoryContext?.promptBlock ?? null,
             hasProject: Boolean(memoryContext?.projectId),
+          })
+        : '';
+
+    const artifactsNote =
+      artifactsServerSpec && mcpConfig?.servers['agentmesh-artifacts']
+        ? buildArtifactsSystemPrompt({
+            hasProject: Boolean(artifactContext?.projectId),
+            planMode: planModeTurn,
           })
         : '';
 
@@ -887,6 +923,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
     const promptPrefixNotes = [
       computerUseNote,
       memoryNote,
+      artifactsNote,
       skillsNote,
       homelabNote,
       ephemeralDbNote,
@@ -1111,6 +1148,11 @@ export class HarnessTurnExecutor implements TurnExecutor {
           request: req,
           emit,
           messageId,
+          onWarning: (message: string) => {
+            this.logger.warn(
+              `[runner] turn warning session=${req.sessionId} turn=${req.turnId} harness=${req.harness}: ${message}`,
+            );
+          },
         });
 
         let stdoutBuffer = '';

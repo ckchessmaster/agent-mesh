@@ -8,6 +8,10 @@ import {
 } from './desktop/index.js';
 import { parseMemoryMcpCliArgs, runMemoryMcpServerStdio } from './memory/index.js';
 import { parseEphemeralDbMcpCliArgs, runEphemeralDbMcpServerStdio } from './ephemeral-db/index.js';
+import {
+  parseArtifactsMcpCliArgs,
+  runArtifactsMcpServerStdio,
+} from './artifacts/index.js';
 import { parseSkillsMcpCliArgs, runSkillsMcpServerStdio } from './skills/index.js';
 import {
   parseMcpApprovalProxyCliArgs,
@@ -66,6 +70,7 @@ export * from './homelab/index.js';
 export * from './ship/index.js';
 export * from './desktop/index.js';
 export * from './memory/index.js';
+export * from './artifacts/index.js';
 export * from './skills/index.js';
 export * from './updater/self-updater.js';
 export * from './tray/index.js';
@@ -319,6 +324,20 @@ export async function runRunnerCli(argv: string[] = process.argv): Promise<void>
       apiBaseUrl: mcpArgs.apiBaseUrl,
       turnToken: mcpArgs.turnToken,
       runnerId: mcpArgs.runnerId,
+    });
+    process.exit(0);
+    return;
+  }
+
+  if (argv.includes('--artifacts-mcp-server')) {
+    const mcpArgs = parseArtifactsMcpCliArgs(argv.slice(2));
+    await runArtifactsMcpServerStdio({
+      apiBaseUrl: mcpArgs.apiBaseUrl,
+      turnToken: mcpArgs.turnToken,
+      projectId: mcpArgs.projectId,
+      sessionId: mcpArgs.sessionId,
+      turnId: mcpArgs.turnId,
+      planMode: mcpArgs.planMode,
     });
     process.exit(0);
     return;

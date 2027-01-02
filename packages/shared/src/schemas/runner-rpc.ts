@@ -1633,6 +1633,23 @@ export const TurnEphemeralDbContextSchema = z.object({
 export type TurnEphemeralDbContext = z.infer<typeof TurnEphemeralDbContextSchema>;
 
 /**
+ * Per-turn artifact upload context. When `enabled`, the runner stages the
+ * built-in `agentmesh-artifacts` MCP server so the agent can upload/list/read
+ * session-scoped and (when the session has a project) project-scoped artifacts
+ * via `/api/runner/artifacts/*`. Session-scoped tools are internal-only; the
+ * external `/mcp` endpoint stays project-only.
+ */
+export const TurnArtifactContextSchema = z.object({
+  enabled: z.boolean(),
+  projectId: z.string().min(1).nullable(),
+  /** Optional explicit API base URL; the runner can also derive it from the server WS URL. */
+  apiBaseUrl: z.string().min(1).nullable(),
+  /** Short-lived HMAC token scoped to { sessionId, projectId, turnId, exp }. */
+  turnToken: z.string().min(1).nullable(),
+});
+export type TurnArtifactContext = z.infer<typeof TurnArtifactContextSchema>;
+
+/**
  * Per-turn auto-trigger custom skill catalog. When `skills` is non-empty, the
  * runner stages a per-turn JSON snapshot and the built-in `agentmesh-skills`
  * MCP server, and injects a compact catalog into the turn prompt so the agent
@@ -1690,6 +1707,7 @@ export const ServerDispatchTurnMessageSchema = z.object({
   projectContext: TurnProjectContextSchema.nullable().optional(),
   memoryContext: TurnMemoryContextSchema.nullable().optional(),
   ephemeralDbContext: TurnEphemeralDbContextSchema.nullable().optional(),
+  artifactContext: TurnArtifactContextSchema.nullable().optional(),
   /**
    * Auto-provisioned ephemeral test Postgres env vars (e.g. TEST_DATABASE_URL,
    * TEST_POSTGRES_CONNECTION_STRING) injected into the harness child process.

@@ -61,6 +61,7 @@ import {
   RunnerTestMcpServerResultMessageSchema,
   ServerTestMcpServerRequestMessageSchema,
   TestMcpServerResultSchema,
+  TurnArtifactContextSchema,
   TurnMcpServerSpecSchema,
   TurnProjectContextSchema,
   UpdateMcpServerInputSchema,
@@ -2463,11 +2464,13 @@ describe('MCP server schemas', () => {
       'agentmesh-memory',
       'agentmesh-skills',
       'agentmesh-ephemeral-db',
+      'agentmesh-artifacts',
     ]);
     expect(validateMcpServerName('github-mcp')).toBe('github-mcp');
     expect(validateMcpServerName('  Sentry.IO  ')).toBe('sentry.io');
     expect(() => validateMcpServerName('playwright')).toThrow(/reserved/i);
     expect(() => validateMcpServerName('agentmesh-memory')).toThrow(/reserved/i);
+    expect(() => validateMcpServerName('agentmesh-artifacts')).toThrow(/reserved/i);
     expect(() => validateMcpServerName('Not Valid')).toThrow();
     expect(() => validateMcpServerName('')).toThrow();
 
@@ -2478,6 +2481,51 @@ describe('MCP server schemas', () => {
         command: 'npx',
       }),
     ).toThrow();
+  });
+
+  it('validates the per-turn artifact upload context', () => {
+    expect(
+      TurnArtifactContextSchema.parse({
+        enabled: true,
+        projectId: null,
+        apiBaseUrl: null,
+        turnToken: 'tok',
+      }),
+    ).toEqual({ enabled: true, projectId: null, apiBaseUrl: null, turnToken: 'tok' });
+    expect(() =>
+      TurnArtifactContextSchema.parse({
+        enabled: true,
+        projectId: '',
+        apiBaseUrl: null,
+        turnToken: 'tok',
+      }),
+    ).toThrow();
+    // Dispatch turns may carry a scoped artifact context.
+    const dispatch = ServerToRunnerMessageSchema.parse({
+      type: 'dispatch_turn',
+      requestId: 'req-1',
+      sessionId: 'sess-1',
+      turnId: 'turn-1',
+      worktreePath: '/workspaces/sessions/sess-1',
+      harness: 'claude',
+      accountId: 'acct-1',
+      model: 'claude-sonnet',
+      tier: 'medium',
+      phase: 'implement',
+      mode: 'autopilot',
+      prompt: 'hello',
+      attachmentPaths: [],
+      artifactContext: {
+        enabled: true,
+        projectId: 'proj-1',
+        apiBaseUrl: 'https://api.example.test',
+        turnToken: 'tok',
+      },
+      homelabContextEnabled: false,
+      homelabNamespaces: [],
+    });
+    expect(dispatch.type).toBe('dispatch_turn');
+    expect('artifactContext' in dispatch).toBe(true);
   });
 
   it('validates remote URLs (http/https only)', () => {

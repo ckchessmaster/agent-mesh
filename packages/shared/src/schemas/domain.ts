@@ -1668,6 +1668,7 @@ export const RESERVED_MCP_SERVER_NAMES = [
   'agentmesh-memory',
   'agentmesh-skills',
   'agentmesh-ephemeral-db',
+  'agentmesh-artifacts',
 ] as const;
 
 export const MCP_SERVER_NAME_MAX_LENGTH = 64;
