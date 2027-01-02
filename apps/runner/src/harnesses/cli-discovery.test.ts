@@ -1521,6 +1521,77 @@ Configuration options:
     await expect(fs.stat(path.join(stateDir, '.copilot', 'logs'))).rejects.toThrow();
   });
 
+  it('syncCliAuthState skips transient .local/bin artifacts, prunes stale .old, and skips unchanged binaries', async () => {
+    const homeBin = path.join(fakeHomeDir, '.local', 'bin');
+    const stateBin = path.join(stateDir, '.local', 'bin');
+    await fs.mkdir(homeBin, { recursive: true });
+    await fs.mkdir(stateBin, { recursive: true });
+
+    const active = ['agy', 'aip', 'uv', 'uvx'];
+    const transient = ['agy.123.old', 'aip.new', 'aip.tmp', 'aip.tmp.42'];
+    for (const name of [...active, ...transient]) {
+      await fs.writeFile(path.join(homeBin, name), `bin-${name}`);
+    }
+    await fs.writeFile(path.join(stateBin, 'agy.stale.old'), 'old-data');
+
+    await syncCliAuthState(stateDir, fakeHomeDir);
+
+    expect((await fs.readdir(stateBin)).sort()).toEqual([...active].sort());
+    expect((await fs.readdir(homeBin)).sort()).toEqual([...active, ...transient].sort());
+    if (process.platform !== 'win32') {
+      const mode = (await fs.stat(path.join(stateBin, 'agy'))).mode & 0o777;
+      expect(mode).toBe(0o755);
+    }
+
+    const firstInode = (await fs.stat(path.join(stateBin, 'agy'))).ino;
+    await syncCliAuthState(stateDir, fakeHomeDir);
+    const secondInode = (await fs.stat(path.join(stateBin, 'agy'))).ino;
+    expect(secondInode).toBe(firstInode);
+  });
+
+  it('syncCliAuthState validates aip/session.json and writes atomically with 0600 permissions', async () => {
+    const homeAip = path.join(fakeHomeDir, '.config', 'aip');
+    const stateAip = path.join(stateDir, '.config', 'aip');
+    await fs.mkdir(homeAip, { recursive: true });
+    await fs.mkdir(stateAip, { recursive: true });
+
+    const healthyJson = JSON.stringify({
+      access_token: 'healthy-token',
+      refresh_token: 'healthy-refresh',
+      expires_at: 4_102_444_800,
+    });
+    await fs.writeFile(path.join(stateAip, 'session.json'), healthyJson);
+    await fs.writeFile(path.join(homeAip, 'session.json'), '{"access":"corrupt"}');
+    await fs.writeFile(path.join(homeAip, 'config.json'), '{"endpoint":"https://example.invalid"}');
+
+    await syncCliAuthState(stateDir, fakeHomeDir);
+
+    // Corrupt HOME session.json must not overwrite healthy PVC copy
+    expect(await fs.readFile(path.join(stateAip, 'session.json'), 'utf8')).toBe(healthyJson);
+    expect(await fs.readFile(path.join(stateAip, 'config.json'), 'utf8')).toContain(
+      'example.invalid',
+    );
+    expect((await fs.readdir(stateAip)).some((name) => name.includes('.tmp-'))).toBe(false);
+    if (process.platform !== 'win32') {
+      expect((await fs.stat(path.join(stateAip, 'config.json'))).mode & 0o777).toBe(0o600);
+    }
+
+    // Valid HOME session.json updates PVC copy atomically with 0600 permissions
+    const updatedJson = JSON.stringify({
+      access_token: 'rotated-access-token',
+      refresh_token: 'rotated-refresh-token',
+      expires_at: 4_102_444_900,
+    });
+    await fs.writeFile(path.join(homeAip, 'session.json'), updatedJson);
+    await syncCliAuthState(stateDir, fakeHomeDir);
+
+    expect(await fs.readFile(path.join(stateAip, 'session.json'), 'utf8')).toBe(updatedJson);
+    expect((await fs.readdir(stateAip)).some((name) => name.includes('.tmp-'))).toBe(false);
+    if (process.platform !== 'win32') {
+      expect((await fs.stat(path.join(stateAip, 'session.json'))).mode & 0o777).toBe(0o600);
+    }
+  });
+
   it('points buildHarnessAuthEnv to synced auth-vault directories unless AGENTMESH_AUTH_SYNC=false', async () => {
     const claudeFiles = [
       {

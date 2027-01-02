@@ -5,7 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   HarnessTypeSchema,
+  isAipSessionRelativePath,
   isOpenRouterBaseUrl,
+  validateAipSessionJson,
   type CliHarnessAuthStatus,
   type CompanionAuthStatus,
   type CompanionProbeSpec,
@@ -593,6 +595,140 @@ export async function tightenAipCredentialDirs(
   }
 }
 
+function isTransientBinArtifact(fileName: string): boolean {
+  return (
+    fileName.endsWith('.old') ||
+    fileName.endsWith('.new') ||
+    fileName.endsWith('.tmp') ||
+    fileName.includes('.tmp.')
+  );
+}
+
+async function syncTreeIncremental(
+  srcRoot: string,
+  dstRoot: string,
+  options: { topDir?: string; isExec?: boolean } = {},
+): Promise<void> {
+  const isExec = options.isExec === true;
+  const topDir = options.topDir ?? '';
+
+  const walk = async (curSrcDir: string, curDstDir: string, relDir: string): Promise<void> => {
+    let entries: fsSync.Dirent[];
+    try {
+      entries = await fs.readdir(curSrcDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    await fs
+      .mkdir(curDstDir, {
+        recursive: true,
+        ...(process.platform !== 'win32' && !isExec ? { mode: 0o700 } : {}),
+      })
+      .catch(() => undefined);
+
+    for (const entry of entries) {
+      const srcPath = path.join(curSrcDir, entry.name);
+      const dstPath = path.join(curDstDir, entry.name);
+
+      let srcStat: fsSync.Stats;
+      try {
+        srcStat = await fs.lstat(srcPath);
+      } catch {
+        continue;
+      }
+      if (srcStat.isSymbolicLink()) {
+        continue;
+      }
+
+      if (srcStat.isDirectory()) {
+        if (SYNC_SKIP_DIR_NAMES.has(entry.name)) {
+          continue;
+        }
+        const nextRelDir = relDir ? `${relDir}/${entry.name}` : entry.name;
+        await walk(srcPath, dstPath, nextRelDir);
+        continue;
+      }
+
+      if (!srcStat.isFile()) {
+        continue;
+      }
+      if (entry.name.includes('.tmp.')) {
+        continue;
+      }
+      if (isExec && isTransientBinArtifact(entry.name)) {
+        continue;
+      }
+
+      try {
+        const dstStat = await fs.lstat(dstPath);
+        if (dstStat.isSymbolicLink()) {
+          continue;
+        }
+        if (
+          dstStat.isFile() &&
+          dstStat.size === srcStat.size &&
+          Math.trunc(dstStat.mtimeMs / 1000) === Math.trunc(srcStat.mtimeMs / 1000)
+        ) {
+          continue;
+        }
+      } catch {
+        // Destination does not exist yet
+      }
+
+      const relPath = relDir ? `${relDir}/${entry.name}` : entry.name;
+      const homeRelPath = topDir ? path.posix.join(topDir, relPath) : relPath;
+      let data: Buffer | null = null;
+      if (!isExec && isAipSessionRelativePath(homeRelPath)) {
+        try {
+          data = await fs.readFile(srcPath);
+        } catch {
+          continue;
+        }
+        if (!validateAipSessionJson(data).valid) {
+          continue;
+        }
+      }
+
+      const tmpPath = `${dstPath}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+      try {
+        if (data !== null) {
+          await fs.writeFile(
+            tmpPath,
+            data,
+            process.platform !== 'win32' ? { mode: 0o600 } : undefined,
+          );
+        } else {
+          await fs.copyFile(srcPath, tmpPath);
+        }
+        await fs.utimes(tmpPath, srcStat.atime, srcStat.mtime).catch(() => undefined);
+        if (process.platform !== 'win32') {
+          await fs.chmod(tmpPath, isExec ? 0o755 : 0o600).catch(() => undefined);
+        }
+        await fs.rename(tmpPath, dstPath);
+      } catch {
+        await fs.rm(tmpPath, { force: true }).catch(() => undefined);
+      }
+    }
+  };
+
+  await walk(srcRoot, dstRoot, '');
+
+  if (isExec) {
+    const dstEntries = await fs.readdir(dstRoot, { withFileTypes: true }).catch(() => null);
+    if (dstEntries) {
+      for (const entry of dstEntries) {
+        if (!entry.name.endsWith('.old')) continue;
+        const full = path.join(dstRoot, entry.name);
+        const st = await fs.lstat(full).catch(() => null);
+        if (st?.isFile() && !st.isSymbolicLink()) {
+          await fs.rm(full, { force: true }).catch(() => undefined);
+        }
+      }
+    }
+  }
+}
+
 /**
  * Best-effort copy of CLI auth state from `$HOME/.{gemini,copilot,claude,codex,config}`
  * into `stateRoot`, skipping ephemeral `antigravity-cli/{log,crashes,cache}` directories.
@@ -632,30 +768,7 @@ export async function syncCliAuthState(
 
     const dstDir = path.join(resolvedState, dir);
     try {
-      await fs.mkdir(dstDir, { recursive: true });
-      await fs.cp(srcDir, dstDir, {
-        recursive: true,
-        force: true,
-        filter: (srcPath) => {
-          // Skip symlinks (e.g. persistent PVC conversation subdirs linked from /root into STATE_ROOT)
-          try {
-            if (fsSync.lstatSync(srcPath).isSymbolicLink()) {
-              return false;
-            }
-          } catch {
-            return false;
-          }
-          const rel = path.relative(srcDir, srcPath);
-          if (!rel) {
-            return true;
-          }
-          const parts = rel.split(path.sep);
-          if (parts.some((segment) => SYNC_SKIP_DIR_NAMES.has(segment))) {
-            return false;
-          }
-          return true;
-        },
-      });
+      await syncTreeIncremental(srcDir, dstDir, { topDir: dir, isExec: false });
       await tightenSensitiveDirPermissions(dstDir);
     } catch {
       // Best-effort sync; ignore individual permission or race errors
@@ -668,8 +781,7 @@ export async function syncCliAuthState(
   if (srcBinStat?.isDirectory()) {
     const dstBinDir = path.join(resolvedState, '.local', 'bin');
     try {
-      await fs.mkdir(dstBinDir, { recursive: true });
-      await fs.cp(srcBinDir, dstBinDir, { recursive: true, force: true });
+      await syncTreeIncremental(srcBinDir, dstBinDir, { isExec: true });
     } catch {
       // Best-effort sync
     }
