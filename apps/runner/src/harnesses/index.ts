@@ -786,6 +786,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
       ? artifactContext?.apiBaseUrl?.trim() || memoryApiBaseUrlFromServerUrl(this.serverWsUrl) || null
       : null;
 
+    const planModeTurn = !isAutopilotMode(req.mode);
     let artifactsServerSpec: McpServerSpec | null = null;
     if (artifactsEnabled && artifactsApiBaseUrl && artifactContext?.turnToken) {
       const baseSpec = resolveArtifactsMcpCommand();
@@ -798,6 +799,7 @@ export class HarnessTurnExecutor implements TurnExecutor {
           AGENTMESH_ARTIFACT_PROJECT_ID: artifactContext.projectId ?? '',
           AGENTMESH_ARTIFACT_SESSION_ID: req.sessionId,
           AGENTMESH_ARTIFACT_TURN_ID: req.turnId,
+          AGENTMESH_ARTIFACT_PLAN_MODE: planModeTurn ? '1' : '0',
         },
       };
     }
@@ -893,7 +895,10 @@ export class HarnessTurnExecutor implements TurnExecutor {
 
     const artifactsNote =
       artifactsServerSpec && mcpConfig?.servers['agentmesh-artifacts']
-        ? buildArtifactsSystemPrompt({ hasProject: Boolean(artifactContext?.projectId) })
+        ? buildArtifactsSystemPrompt({
+            hasProject: Boolean(artifactContext?.projectId),
+            planMode: planModeTurn,
+          })
         : '';
 
     const skillsNote =

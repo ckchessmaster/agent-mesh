@@ -18,6 +18,7 @@ import type {
   ProjectRow,
 } from '../db/schema.js';
 import { decryptSecret, encryptSecret } from '../security/crypto.js';
+import { stripNullBytes } from '../sessions/session-store.js';
 import { buildAttachmentUrl } from '../storage/s3.js';
 
 export interface ProjectDto {
@@ -605,9 +606,11 @@ export class DrizzleProjectStore implements ProjectStore {
     name: string,
     input: UpsertProjectArtifactInput,
   ): Promise<ProjectArtifactDto> {
-    const existing = await this.getArtifactByName(projectId, name);
+    const cleanName = stripNullBytes(name);
+    const cleanContent = stripNullBytes(input.content);
+    const existing = await this.getArtifactByName(projectId, cleanName);
     const nextVersion = existing ? existing.version + 1 : 1;
-    const kind = input.kind ?? existing?.kind ?? inferProjectArtifactKind(name);
+    const kind = input.kind ?? existing?.kind ?? inferProjectArtifactKind(cleanName);
     const sourceSessionId =
       input.sourceSessionId !== undefined
         ? input.sourceSessionId
@@ -619,9 +622,9 @@ export class DrizzleProjectStore implements ProjectStore {
       .values({
         id: existing?.id ?? randomUUID(),
         projectId,
-        name,
+        name: cleanName,
         kind,
-        content: input.content,
+        content: cleanContent,
         version: nextVersion,
         sourceSessionId,
         createdAt: existing ? new Date(existing.createdAt) : now,
@@ -631,7 +634,7 @@ export class DrizzleProjectStore implements ProjectStore {
         target: [projectArtifacts.projectId, projectArtifacts.name],
         set: {
           kind,
-          content: input.content,
+          content: cleanContent,
           version: nextVersion,
           sourceSessionId,
           updatedAt: now,
@@ -1000,16 +1003,18 @@ export class InMemoryProjectStore implements ProjectStore {
     name: string,
     input: UpsertProjectArtifactInput,
   ): Promise<ProjectArtifactDto> {
+    const cleanName = stripNullBytes(name);
+    const cleanContent = stripNullBytes(input.content);
     const list = this.artifactsMap.get(projectId) ?? [];
-    const idx = list.findIndex((a) => a.name === name);
+    const idx = list.findIndex((a) => a.name === cleanName);
     const existing = idx >= 0 ? list[idx]! : null;
     const now = new Date().toISOString();
     const dto: ProjectArtifactDto = {
       id: existing?.id ?? randomUUID(),
       projectId,
-      name,
-      kind: input.kind ?? existing?.kind ?? inferProjectArtifactKind(name),
-      content: input.content,
+      name: cleanName,
+      kind: input.kind ?? existing?.kind ?? inferProjectArtifactKind(cleanName),
+      content: cleanContent,
       version: existing ? existing.version + 1 : 1,
       sourceSessionId:
         input.sourceSessionId !== undefined

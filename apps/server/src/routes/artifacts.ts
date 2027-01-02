@@ -1,4 +1,4 @@
-import { ArtifactKindSchema } from '@agentmesh/shared';
+import { ArtifactKindSchema, isAutopilotMode } from '@agentmesh/shared';
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
@@ -55,7 +55,12 @@ const ArtifactUploadBodySchema = z.object({
     .refine((name) => !name.split('/').some((segment) => segment === '..'), {
       message: 'Artifact name must not contain path traversal segments.',
     }),
-  content: z.string().max(2_000_000),
+  content: z
+    .string()
+    .max(2_000_000)
+    .refine((content) => !content.includes('\u0000'), {
+      message: 'Artifact content must not contain NUL bytes.',
+    }),
   kind: ArtifactKindSchema.optional(),
   contentType: z.string().trim().max(200).optional(),
 });
@@ -170,6 +175,13 @@ export function registerArtifactRunnerRoutes(
         },
         async (request, reply) => {
         const token = request.artifactTurnToken!;
+        const session = await deps.sessionStore.getById(token.sessionId);
+        if (session?.sessionKind === 'pr_review') {
+          return reply.code(403).send({
+            error: 'forbidden',
+            message: 'PR review sessions are read-only and cannot upload artifacts.',
+          });
+        }
         const body = validateArtifactBody(request.body, reply);
         if (!body) return reply;
         const artifact = await deps.sessionStore.upsertArtifact(token.sessionId, body.name, {
@@ -251,6 +263,20 @@ export function registerArtifactRunnerRoutes(
           return reply.code(403).send({
             error: 'no_project',
             message: 'This session is not attached to a project.',
+          });
+        }
+        const session = await deps.sessionStore.getById(token.sessionId);
+        if (session?.sessionKind === 'pr_review') {
+          return reply.code(403).send({
+            error: 'forbidden',
+            message: 'PR review sessions are read-only and cannot upload artifacts.',
+          });
+        }
+        if (session && !isAutopilotMode(session.mode)) {
+          return reply.code(403).send({
+            error: 'plan_mode_read_only',
+            message:
+              'Project artifact uploads are disabled in read-only Plan Mode. Use session_artifact_upload or switch to Autopilot.',
           });
         }
         const body = validateArtifactBody(request.body, reply);

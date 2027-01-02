@@ -1220,7 +1220,10 @@ export function buildMemorySystemPrompt(opts: {
  * turn prompt when the built-in `agentmesh-artifacts` MCP server is staged,
  * explaining the session vs project scope split.
  */
-export function buildArtifactsSystemPrompt(opts: { hasProject: boolean }): string {
+export function buildArtifactsSystemPrompt(opts: {
+  hasProject: boolean;
+  planMode?: boolean;
+}): string {
   const lines = [
     '[AgentMesh Artifacts Enabled]',
     'You can manage artifacts through the `agentmesh-artifacts` MCP server:',
@@ -1228,10 +1231,17 @@ export function buildArtifactsSystemPrompt(opts: { hasProject: boolean }): strin
   ];
 
   if (opts.hasProject) {
-    lines.push(
-      '- `project_artifact_upload` / `project_artifact_list` / `project_artifact_get`: project-scoped artifacts that persist across sessions and are readable from the project dashboard and external MCP API.',
-      '- Use session scope for turn-specific outputs; use project scope for durable documentation the whole project needs.',
-    );
+    if (opts.planMode) {
+      lines.push(
+        '- `project_artifact_list` / `project_artifact_get`: read project-scoped artifacts for context.',
+        '- Plan Mode is read-only for durable project artifacts (`project_artifact_upload` is disabled until Autopilot mode). Use `session_artifact_upload` for this session.',
+      );
+    } else {
+      lines.push(
+        '- `project_artifact_upload` / `project_artifact_list` / `project_artifact_get`: project-scoped artifacts that persist across sessions and are readable from the project dashboard and external MCP API.',
+        '- Use session scope for turn-specific outputs; use project scope for durable documentation the whole project needs.',
+      );
+    }
   } else {
     lines.push(
       '- This session is not attached to a project, so project-scoped artifact tools are unavailable; use session scope.',

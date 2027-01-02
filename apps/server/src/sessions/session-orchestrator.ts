@@ -2947,7 +2947,9 @@ export class SessionOrchestrator {
 
         // Per-turn artifact upload context for the built-in `agentmesh-artifacts`
         // MCP server: session-scoped uploads always, project-scoped uploads when
-        // the session has a project. Reuses the memory turn token when present.
+        // the session has a project (read-only Plan Mode hides/blocks durable
+        // project writes on both runner and server). Disabled for automated
+        // `pr_review` child sessions so reviewers stay strictly read-only.
         let artifactContext:
           | {
               enabled: boolean;
@@ -2956,7 +2958,7 @@ export class SessionOrchestrator {
               turnToken: string | null;
             }
           | null = null;
-        if (this.deps.memoryTurnTokenSecret) {
+        if (this.deps.memoryTurnTokenSecret && session.sessionKind !== 'pr_review') {
           const artifactTurnToken =
             memoryContext?.turnToken ??
             createMemoryTurnToken(

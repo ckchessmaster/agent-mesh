@@ -245,6 +245,7 @@ describe('agentmesh-artifacts MCP server', () => {
       projectId: 'proj-env',
       sessionId: 'sess-env',
       turnId: 'turn-env',
+      planMode: false,
     });
 
     const fromArgs = parseArtifactsMcpCliArgs(
@@ -268,13 +269,57 @@ describe('agentmesh-artifacts MCP server', () => {
       projectId: 'proj-arg',
       sessionId: 'sess-arg',
       turnId: 'turn-arg',
+      planMode: false,
     });
 
     const emptyProject = parseArtifactsMcpCliArgs(['--project-id', '  '], {});
     expect(emptyProject.projectId).toBeNull();
+    expect(emptyProject.planMode).toBe(false);
+
+    expect(
+      parseArtifactsMcpCliArgs([], { AGENTMESH_ARTIFACT_PLAN_MODE: '1' }).planMode,
+    ).toBe(true);
+    expect(
+      parseArtifactsMcpCliArgs([], { AGENTMESH_ARTIFACT_PLAN_MODE: 'true' }).planMode,
+    ).toBe(true);
+    expect(parseArtifactsMcpCliArgs(['--plan-mode'], {}).planMode).toBe(true);
   });
 
-  it('serves stdio JSON-RPC lines end to end', async () => {
+  it('hides and blocks project_artifact_upload in read-only Plan Mode', async () => {
+    const { fetchImpl, calls } = createMockFetch({ payload: {} });
+    const server = new ArtifactsMcpServer({
+      apiBaseUrl: 'http://server.local:5000',
+      turnToken: 'tok',
+      projectId: 'proj-1',
+      planMode: true,
+      fetchImpl,
+    });
+
+    const listRes = await server.handleRequest({ id: 1, method: 'tools/list' });
+    expect(toolNames((listRes!.result as { tools: { name: string }[] }).tools)).toEqual([
+      'session_artifact_upload',
+      'session_artifact_list',
+      'session_artifact_get',
+      'project_artifact_list',
+      'project_artifact_get',
+    ]);
+
+    const blocked = await server.handleRequest({
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'project_artifact_upload',
+        arguments: { name: 'spec.md', content: '# Nope' },
+      },
+    });
+    expect((blocked!.result as { isError?: boolean }).isError).toBe(true);
+    expect(
+      JSON.parse((blocked!.result as { content: { text: string }[] }).content[0]!.text).error,
+    ).toMatch(/Plan Mode is read-only/i);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('serves stdio JSON-RPC lines end to end without poisoning on malformed values', async () => {
     const { fetchImpl } = createMockFetch({
       payload: { artifacts: [], total: 0 },
     });
@@ -293,6 +338,11 @@ describe('agentmesh-artifacts MCP server', () => {
 
     stdin.write(`${JSON.stringify({ id: 1, method: 'initialize' })}\n`);
     stdin.write('not json\n');
+    stdin.write('null\n');
+    stdin.write('123\n');
+    stdin.write('"hello"\n');
+    stdin.write('[]\n');
+    stdin.write(`${JSON.stringify({ id: 9 })}\n`);
     stdin.write(
       `${JSON.stringify({
         id: 2,
@@ -304,9 +354,51 @@ describe('agentmesh-artifacts MCP server', () => {
     await run;
 
     const lines = chunks.join('').trim().split('\n').map((l) => JSON.parse(l));
-    expect(lines).toHaveLength(3);
+    expect(lines).toHaveLength(8);
     expect(lines[0].result.serverInfo.name).toBe(ARTIFACTS_MCP_SERVER_NAME);
     expect(lines[1].error.code).toBe(-32700);
-    expect(lines[2].result.content[0].text).toContain('artifacts');
+    expect(lines[2].error.code).toBe(-32600);
+    expect(lines[3].error.code).toBe(-32600);
+    expect(lines[4].error.code).toBe(-32600);
+    expect(lines[5].error.code).toBe(-32600);
+    expect(lines[6].id).toBe(9);
+    expect(lines[6].error.code).toBe(-32600);
+    expect(lines[7].id).toBe(2);
+    expect(lines[7].result.content[0].text).toContain('artifacts');
+  });
+
+  it('keeps processing subsequent requests when stdout.write throws synchronously', async () => {
+    const { fetchImpl } = createMockFetch({
+      payload: { artifacts: [], total: 0 },
+    });
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const received: string[] = [];
+    let failFirst = true;
+    const origWrite = stdout.write.bind(stdout);
+    stdout.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+      if (failFirst) {
+        failFirst = false;
+        throw new Error('simulated broken pipe');
+      }
+      received.push(String(chunk));
+      return (origWrite as (...args: unknown[]) => boolean)(chunk, ...rest);
+    }) as typeof stdout.write;
+
+    const run = runArtifactsMcpServerStdio({
+      apiBaseUrl: 'http://server.local:5000',
+      turnToken: 'tok',
+      fetchImpl,
+      stdin,
+      stdout,
+    });
+
+    stdin.write(`${JSON.stringify({ id: 1, method: 'ping' })}\n`);
+    stdin.write(`${JSON.stringify({ id: 2, method: 'ping' })}\n`);
+    stdin.end();
+    await run;
+
+    expect(received).toHaveLength(1);
+    expect(JSON.parse(received[0]!).id).toBe(2);
   });
 });

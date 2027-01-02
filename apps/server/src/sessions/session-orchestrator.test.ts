@@ -6797,4 +6797,53 @@ describe('Runner targeting: inheritance, threading, lastRunnerId, fork carry-ove
 
     await app.close();
   });
+
+  it('omits artifactContext when dispatching read-only pr_review child sessions', async () => {
+    const mockRunner = new MockRunnerDispatcher(async (input) => ({
+      type: 'turn_result',
+      requestId: `req-${input.sessionId}`,
+      sessionId: input.sessionId,
+      turnId: input.turnId,
+      status: 'completed',
+      finalText: 'ok',
+      durationMs: 10,
+    }));
+
+    const app = await buildApp({
+      config: createTestConfig(),
+      runnerDispatcher: mockRunner,
+    });
+    await app.ready();
+    const repo = await seedStandardRepoAndProviders(app, headers);
+
+    const standard = await app.ctx.sessionStore.create({
+      title: 'Standard session',
+      sessionKind: 'standard',
+      repoId: repo.id,
+      mode: 'autopilot',
+      phase: 'implement',
+    });
+    const review = await app.ctx.sessionStore.create({
+      title: 'PR Review: Standard session',
+      sessionKind: 'pr_review',
+      parentSessionId: standard.id,
+      repoId: repo.id,
+      mode: 'interactive',
+      phase: 'pr_review',
+    });
+
+    await app.ctx.sessionOrchestrator.sendMessage(standard.id, { content: 'hi' });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(standard.id);
+    await app.ctx.sessionOrchestrator.sendMessage(review.id, { content: 'review' });
+    await app.ctx.sessionOrchestrator.waitForSessionIdle(review.id);
+
+    const standardDispatch = mockRunner.dispatches.find((d) => d.input.sessionId === standard.id);
+    const reviewDispatch = mockRunner.dispatches.find((d) => d.input.sessionId === review.id);
+    expect(standardDispatch).toBeDefined();
+    expect(reviewDispatch).toBeDefined();
+    expect(standardDispatch?.input.artifactContext).toMatchObject({ enabled: true });
+    expect(reviewDispatch?.input.artifactContext).toBeUndefined();
+
+    await app.close();
+  });
 });

@@ -1591,6 +1591,13 @@ describe('agentmesh-artifacts MCP staging', () => {
     expect(withProject).toContain('session_artifact_upload');
     expect(withProject).toContain('project_artifact_upload');
 
+    const withProjectPlanMode = buildArtifactsSystemPrompt({
+      hasProject: true,
+      planMode: true,
+    });
+    expect(withProjectPlanMode).toContain('project_artifact_list');
+    expect(withProjectPlanMode).toContain('disabled until Autopilot mode');
+
     const withoutProject = buildArtifactsSystemPrompt({ hasProject: false });
     expect(withoutProject).toContain('not attached to a project');
     expect(withoutProject).not.toContain('project_artifact_upload` /');

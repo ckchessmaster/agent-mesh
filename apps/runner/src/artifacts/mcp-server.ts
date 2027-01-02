@@ -164,11 +164,22 @@ const PROJECT_ARTIFACT_TOOLS: readonly ArtifactsMcpToolDefinition[] = [
   },
 ];
 
-/** Tool list for a turn: project tools only appear when the session has a project. */
-export function listArtifactsMcpTools(hasProject: boolean): ArtifactsMcpToolDefinition[] {
-  return hasProject
-    ? [...SESSION_ARTIFACT_TOOLS, ...PROJECT_ARTIFACT_TOOLS]
-    : [...SESSION_ARTIFACT_TOOLS];
+/**
+ * Tool list for a turn: project tools only appear when the session has a project.
+ * In read-only Plan Mode, `project_artifact_upload` is omitted so agents cannot
+ * mutate durable cross-session project artifacts without Autopilot mode.
+ */
+export function listArtifactsMcpTools(
+  hasProject: boolean,
+  planMode = false,
+): ArtifactsMcpToolDefinition[] {
+  if (!hasProject) {
+    return [...SESSION_ARTIFACT_TOOLS];
+  }
+  const projectTools = planMode
+    ? PROJECT_ARTIFACT_TOOLS.filter((tool) => tool.name !== 'project_artifact_upload')
+    : PROJECT_ARTIFACT_TOOLS;
+  return [...SESSION_ARTIFACT_TOOLS, ...projectTools];
 }
 
 export interface ArtifactsMcpServerOptions {
@@ -177,6 +188,8 @@ export interface ArtifactsMcpServerOptions {
   projectId?: string | null;
   sessionId?: string | null;
   turnId?: string | null;
+  /** When true (read-only Plan Mode), durable `project_artifact_upload` is disabled. */
+  planMode?: boolean;
   fetchImpl?: typeof fetch;
 }
 
@@ -192,8 +205,26 @@ export class ArtifactsMcpServer {
   async handleRequest(
     request: ArtifactsJsonRpcRequest,
   ): Promise<ArtifactsJsonRpcResponse | null> {
-    const id = request.id ?? null;
-    if (request.id === undefined) {
+    if (!request || typeof request !== 'object' || Array.isArray(request)) {
+      return {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Invalid Request' },
+      };
+    }
+
+    const hasId = Object.prototype.hasOwnProperty.call(request, 'id') && request.id !== undefined;
+    const id = hasId ? request.id! : null;
+
+    if (typeof request.method !== 'string' || !request.method) {
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32600, message: 'Invalid Request' },
+      };
+    }
+
+    if (!hasId) {
       return null;
     }
 
@@ -217,7 +248,12 @@ export class ArtifactsMcpServer {
       return {
         jsonrpc: '2.0',
         id,
-        result: { tools: listArtifactsMcpTools(Boolean(this.options.projectId)) },
+        result: {
+          tools: listArtifactsMcpTools(
+            Boolean(this.options.projectId),
+            this.options.planMode === true,
+          ),
+        },
       };
     }
 
@@ -252,6 +288,11 @@ export class ArtifactsMcpServer {
       if (isProject && !this.options.projectId) {
         return this.toolError(
           'This session is not attached to a project, so project-scoped artifact tools are unavailable.',
+        );
+      }
+      if (name === 'project_artifact_upload' && this.options.planMode === true) {
+        return this.toolError(
+          'Plan Mode is read-only for durable project artifacts. Use session_artifact_upload for this session or ask the user to switch to Autopilot.',
         );
       }
 
@@ -335,12 +376,15 @@ export function parseArtifactsMcpCliArgs(
   projectId: string | null;
   sessionId: string | null;
   turnId: string | null;
+  planMode: boolean;
 } {
   let apiBaseUrl = env.AGENTMESH_ARTIFACT_API_URL?.trim() ?? '';
   let turnToken = env.AGENTMESH_ARTIFACT_TURN_TOKEN?.trim() ?? '';
   let projectId: string | null = env.AGENTMESH_ARTIFACT_PROJECT_ID?.trim() || null;
   let sessionId: string | null = env.AGENTMESH_ARTIFACT_SESSION_ID?.trim() || null;
   let turnId: string | null = env.AGENTMESH_ARTIFACT_TURN_ID?.trim() || null;
+  const planModeEnv = env.AGENTMESH_ARTIFACT_PLAN_MODE?.trim().toLowerCase();
+  let planMode = planModeEnv === '1' || planModeEnv === 'true';
 
   for (let i = 0; i < args.length; i += 1) {
     const flag = args[i];
@@ -359,15 +403,26 @@ export function parseArtifactsMcpCliArgs(
     } else if (flag === '--turn-id' && args[i + 1]) {
       turnId = args[i + 1]!.trim() || null;
       i += 1;
+    } else if (flag === '--plan-mode') {
+      planMode = true;
     }
   }
 
-  return { apiBaseUrl, turnToken, projectId, sessionId, turnId };
+  return { apiBaseUrl, turnToken, projectId, sessionId, turnId, planMode };
 }
 
 export interface RunArtifactsMcpServerStdioOptions extends ArtifactsMcpServerOptions {
   stdin?: Readable;
   stdout?: Writable;
+}
+
+function safeWriteJsonRpc(stdout: Writable, message: ArtifactsJsonRpcResponse): void {
+  if (stdout.destroyed || !stdout.writable) return;
+  try {
+    stdout.write(`${JSON.stringify(message)}\n`);
+  } catch {
+    // Ignore write failures (e.g. broken pipe) so subsequent lines remain unpoisoned.
+  }
 }
 
 export async function runArtifactsMcpServerStdio(
@@ -383,21 +438,35 @@ export async function runArtifactsMcpServerStdio(
   const handleLine = async (line: string) => {
     const trimmed = line.trim();
     if (!trimmed) return;
-    let parsed: ArtifactsJsonRpcRequest;
+    let parsed: unknown;
     try {
-      parsed = JSON.parse(trimmed) as ArtifactsJsonRpcRequest;
+      parsed = JSON.parse(trimmed);
     } catch {
-      const errRes: ArtifactsJsonRpcResponse = {
+      safeWriteJsonRpc(stdout, {
         jsonrpc: '2.0',
         id: null,
         error: { code: -32700, message: 'Parse error' },
-      };
-      stdout.write(`${JSON.stringify(errRes)}\n`);
+      });
       return;
     }
-    const res = await server.handleRequest(parsed);
-    if (res) {
-      stdout.write(`${JSON.stringify(res)}\n`);
+    try {
+      const res = await server.handleRequest(parsed as ArtifactsJsonRpcRequest);
+      if (res) {
+        safeWriteJsonRpc(stdout, res);
+      }
+    } catch (err) {
+      const rawId =
+        parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+          ? ((parsed as { id?: string | number | null }).id ?? null)
+          : null;
+      safeWriteJsonRpc(stdout, {
+        jsonrpc: '2.0',
+        id: rawId,
+        error: {
+          code: -32603,
+          message: err instanceof Error ? err.message : String(err),
+        },
+      });
     }
   };
 
@@ -407,7 +476,7 @@ export async function runArtifactsMcpServerStdio(
       const lines = buffer.split(/\r?\n/);
       buffer = lines.pop() ?? '';
       for (const line of lines) {
-        processing = processing.then(() => handleLine(line));
+        processing = processing.then(() => handleLine(line)).catch(() => undefined);
       }
     });
 
@@ -415,7 +484,7 @@ export async function runArtifactsMcpServerStdio(
       if (buffer.trim()) {
         const tail = buffer;
         buffer = '';
-        processing = processing.then(() => handleLine(tail));
+        processing = processing.then(() => handleLine(tail)).catch(() => undefined);
       }
       void processing.finally(() => resolve());
     });

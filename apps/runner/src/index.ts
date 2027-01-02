@@ -337,6 +337,7 @@ export async function runRunnerCli(argv: string[] = process.argv): Promise<void>
       projectId: mcpArgs.projectId,
       sessionId: mcpArgs.sessionId,
       turnId: mcpArgs.turnId,
+      planMode: mcpArgs.planMode,
     });
     process.exit(0);
     return;

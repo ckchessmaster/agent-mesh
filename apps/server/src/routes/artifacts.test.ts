@@ -271,6 +271,118 @@ describe('Runner artifact routes (/api/runner/artifacts)', () => {
     });
     expect(badKind.statusCode).toBe(400);
 
+    const nulSession = await app.inject({
+      method: 'POST',
+      url: '/api/runner/artifacts/session',
+      headers,
+      payload: { name: 'x.md', content: 'hello\u0000world' },
+    });
+    expect(nulSession.statusCode).toBe(400);
+
+    const nulProject = await app.inject({
+      method: 'POST',
+      url: '/api/runner/artifacts/project',
+      headers: { authorization: `Bearer ${makeToken('sess-a', 'proj-a')}` },
+      payload: { name: 'x.md', content: 'hello\u0000world' },
+    });
+    expect(nulProject.statusCode).toBe(400);
+
+    await app.close();
+  });
+
+  it('strips NUL bytes in ProjectStore.upsertArtifact (defense in depth for Postgres)', async () => {
+    const projectStore = new InMemoryProjectStore();
+    const saved = await projectStore.upsertArtifact('proj-1', 'bad\u0000name.md', {
+      content: 'a\u0000b\u0000c',
+    });
+    expect(saved.name).toBe('badname.md');
+    expect(saved.content).toBe('abc');
+  });
+
+  it('blocks pr_review sessions from uploading artifacts and blocks project uploads in Plan Mode', async () => {
+    const sessionStore = new InMemorySessionStore();
+    const projectStore = new InMemoryProjectStore();
+    const app = Fastify();
+    registerArtifactRunnerRoutes(app, {
+      sessionStore,
+      projectStore,
+      eventBus: new SessionEventBus(),
+      turnTokenSecret: SECRET,
+    });
+    await app.ready();
+
+    const prReviewSession = await sessionStore.create({
+      title: 'PR Review: test',
+      sessionKind: 'pr_review',
+      projectId: 'proj-a',
+      mode: 'interactive',
+      phase: 'pr_review',
+    });
+    const planSession = await sessionStore.create({
+      title: 'Plan session',
+      sessionKind: 'standard',
+      projectId: 'proj-a',
+      mode: 'interactive',
+      phase: 'grill_me',
+    });
+    const autoSession = await sessionStore.create({
+      title: 'Autopilot session',
+      sessionKind: 'standard',
+      projectId: 'proj-a',
+      mode: 'autopilot',
+      phase: 'implement',
+    });
+
+    const prReviewHeaders = { authorization: `Bearer ${makeToken(prReviewSession.id, 'proj-a')}` };
+    const planHeaders = { authorization: `Bearer ${makeToken(planSession.id, 'proj-a')}` };
+    const autoHeaders = { authorization: `Bearer ${makeToken(autoSession.id, 'proj-a')}` };
+
+    // pr_review cannot write session or project artifacts
+    for (const url of ['/api/runner/artifacts/session', '/api/runner/artifacts/project']) {
+      const res = await app.inject({
+        method: 'POST',
+        url,
+        headers: prReviewHeaders,
+        payload: { name: 'note.md', content: 'nope' },
+      });
+      expect(res.statusCode).toBe(403);
+    }
+
+    // Plan Mode can upload session artifacts and read project artifacts,
+    // but cannot upload durable project artifacts.
+    const planSessionUpload = await app.inject({
+      method: 'POST',
+      url: '/api/runner/artifacts/session',
+      headers: planHeaders,
+      payload: { name: 'plan.md', content: '# Draft plan' },
+    });
+    expect(planSessionUpload.statusCode).toBe(201);
+
+    const planProjectRead = await app.inject({
+      method: 'GET',
+      url: '/api/runner/artifacts/project',
+      headers: planHeaders,
+    });
+    expect(planProjectRead.statusCode).toBe(200);
+
+    const planProjectUpload = await app.inject({
+      method: 'POST',
+      url: '/api/runner/artifacts/project',
+      headers: planHeaders,
+      payload: { name: 'spec.md', content: '# Spec' },
+    });
+    expect(planProjectUpload.statusCode).toBe(403);
+    expect((planProjectUpload.json() as { error: string }).error).toBe('plan_mode_read_only');
+
+    // Autopilot can upload project artifacts
+    const autoProjectUpload = await app.inject({
+      method: 'POST',
+      url: '/api/runner/artifacts/project',
+      headers: autoHeaders,
+      payload: { name: 'spec.md', content: '# Spec' },
+    });
+    expect(autoProjectUpload.statusCode).toBe(201);
+
     await app.close();
   });
 });
