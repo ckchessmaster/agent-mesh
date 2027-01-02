@@ -23,8 +23,10 @@ export {
   escapePgLiteral,
   normalizeK8sHostname,
   parseHostPort,
+  resolvePgConnectionConfig,
   sanitizePgError,
 } from './ephemeral-db-service.js';
+export type { ResolvedPgConnectionConfig } from './ephemeral-db-service.js';
 export { K8sServiceEndpointResolver } from './k8s-service-lookup.js';
 export type {
   K8sServiceHttpGetter,

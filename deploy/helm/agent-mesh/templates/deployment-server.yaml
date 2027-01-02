@@ -120,6 +120,8 @@ spec:
                   name: {{ printf "%s-app" (include "agent-mesh.ephemeralDbClusterName" .) }}
                   key: uri
                   optional: true
+            - name: EPHEMERAL_PG_SSL_CA_FILE
+              value: /etc/agent-mesh/ephemeral-pg-ca/ca.crt
             {{- end }}
             {{- range $name, $value := .Values.server.env }}
             - name: {{ $name }}
@@ -144,6 +146,20 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            {{- if eq (include "agent-mesh.ephemeralDbUsesCnpgSecret" .) "true" }}
+            - name: ephemeral-pg-ca
+              mountPath: /etc/agent-mesh/ephemeral-pg-ca
+              readOnly: true
+            {{- end }}
       volumes:
         - name: tmp
           emptyDir: {}
+        {{- if eq (include "agent-mesh.ephemeralDbUsesCnpgSecret" .) "true" }}
+        - name: ephemeral-pg-ca
+          secret:
+            secretName: {{ printf "%s-ca" (include "agent-mesh.ephemeralDbClusterName" .) }}
+            optional: true
+            items:
+              - key: ca.crt
+                path: ca.crt
+        {{- end }}

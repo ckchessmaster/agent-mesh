@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import pg from 'pg';
 import type { EphemeralDbEndpointType } from '../db/schema.js';
 import type { EphemeralDbLeaseDto, EphemeralDbStore } from './ephemeral-db-store.js';
@@ -40,6 +41,7 @@ export interface EphemeralDbAdminDriver {
 
 export interface EphemeralDbConfig {
   adminUrl?: string;
+  sslCaFile?: string;
   controlPlaneDatabaseUrl?: string;
   allowedHosts: string[];
   inClusterHost?: string;
@@ -203,16 +205,117 @@ export function buildConnectionUrl(params: {
   return url.toString();
 }
 
-export function createPgAdminDriver(adminUrl: string): EphemeralDbAdminDriver {
-  const pool = new Pool({
-    connectionString: adminUrl,
-    max: 2,
-    idleTimeoutMillis: 30_000,
-    connectionTimeoutMillis: 5_000,
-  });
+export interface ResolvedPgConnectionConfig {
+  connectionString: string;
+  ssl?: {
+    ca: string;
+    rejectUnauthorized: boolean;
+    checkServerIdentity?: () => undefined;
+  };
+}
+
+// Cache successfully-read CA bundles so we only touch the filesystem once per
+// pod lifetime. ENOENT misses are intentionally NOT cached: the optional Helm
+// secret mount may materialize after boot (CNPG still provisioning the
+// <clusterName>-ca Secret), and the next attempt should pick it up.
+const sslCaPemCache = new Map<string, string>();
+const warnedSslCaFiles = new Set<string>();
+
+/**
+ * Resolves a postgres connection URL into `pg` Pool/Client options, optionally
+ * layering in a TLS CA bundle so `node-postgres` can verify CNPG's self-signed
+ * cluster certificate (pg enforces full chain verification on `sslmode=require`,
+ * unlike libpq's `require`).
+ */
+export function resolvePgConnectionConfig(
+  rawUrl: string,
+  sslCaFile?: string,
+  onWarn?: (message: string) => void,
+): ResolvedPgConnectionConfig {
+  if (!sslCaFile) {
+    return { connectionString: rawUrl };
+  }
+
+  let sslmode = '';
+  try {
+    sslmode = (new URL(rawUrl).searchParams.get('sslmode') ?? '').toLowerCase();
+  } catch {
+    return { connectionString: rawUrl };
+  }
+  // Never upgrade an explicitly plaintext connection to TLS.
+  if (sslmode === 'disable') {
+    return { connectionString: rawUrl };
+  }
+
+  let ca = sslCaPemCache.get(sslCaFile);
+  if (ca === undefined) {
+    try {
+      ca = readFileSync(sslCaFile, 'utf8');
+      sslCaPemCache.set(sslCaFile, ca);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        if (!warnedSslCaFiles.has(sslCaFile)) {
+          warnedSslCaFiles.add(sslCaFile);
+          onWarn?.(
+            `Ephemeral DB TLS CA file not found at ${sslCaFile}; using default pg SSL verification until the CA Secret materializes`,
+          );
+        }
+        return { connectionString: rawUrl };
+      }
+      throw err;
+    }
+  }
+
+  // Strip sslmode from the URL so pg-connection-string does not conflict with
+  // the explicit ssl object (pg rejects sslmode alongside ssl options).
+  const url = new URL(rawUrl);
+  url.searchParams.delete('sslmode');
+  return {
+    connectionString: url.toString(),
+    ssl: {
+      ca,
+      rejectUnauthorized: true,
+      ...(sslmode === 'verify-ca' ? { checkServerIdentity: () => undefined } : {}),
+    },
+  };
+}
+
+export function createPgAdminDriver(
+  adminUrl: string,
+  options?: { sslCaFile?: string; onWarn?: (message: string) => void },
+): EphemeralDbAdminDriver {
+  const sslCaFile = options?.sslCaFile;
+  const onWarn = options?.onWarn;
+  const makePool = (cfg: ResolvedPgConnectionConfig) =>
+    new Pool({
+      connectionString: cfg.connectionString,
+      ssl: cfg.ssl,
+      max: 2,
+      idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 5_000,
+    });
+
+  let current = resolvePgConnectionConfig(adminUrl, sslCaFile, onWarn);
+  let pool = makePool(current);
+
+  // The optional CA Secret may not exist when the driver is constructed; if it
+  // materializes later, rebuild the pool so new connections pick up the CA.
+  const refreshPoolIfCaChanged = (): void => {
+    const next = resolvePgConnectionConfig(adminUrl, sslCaFile, onWarn);
+    if (
+      next.connectionString !== current.connectionString ||
+      (next.ssl?.ca ?? null) !== (current.ssl?.ca ?? null)
+    ) {
+      const stale = pool;
+      current = next;
+      pool = makePool(next);
+      void stale.end().catch(() => undefined);
+    }
+  };
 
   return {
     async ping() {
+      refreshPoolIfCaChanged();
       const client = await pool.connect();
       try {
         await client.query('SELECT 1');
@@ -222,6 +325,7 @@ export function createPgAdminDriver(adminUrl: string): EphemeralDbAdminDriver {
       }
     },
     async withAdminClient<T>(fn: (client: EphemeralDbAdminClient) => Promise<T>): Promise<T> {
+      refreshPoolIfCaChanged();
       const client = await pool.connect();
       try {
         return await fn(client as unknown as EphemeralDbAdminClient);
@@ -234,10 +338,12 @@ export function createPgAdminDriver(adminUrl: string): EphemeralDbAdminDriver {
       fn: (client: EphemeralDbAdminClient) => Promise<T>,
     ): Promise<T> {
       assertValidDbName(dbName);
-      const targetUrl = new URL(adminUrl);
+      const cfg = resolvePgConnectionConfig(adminUrl, sslCaFile, onWarn);
+      const targetUrl = new URL(cfg.connectionString);
       targetUrl.pathname = `/${dbName}`;
       const client = new Client({
         connectionString: targetUrl.toString(),
+        ssl: cfg.ssl,
         connectionTimeoutMillis: 5_000,
       });
       await client.connect();
@@ -284,7 +390,10 @@ export class EphemeralDbService {
     if (deps.driver) {
       this.driver = deps.driver;
     } else if (deps.config.adminUrl) {
-      this.driver = createPgAdminDriver(deps.config.adminUrl);
+      this.driver = createPgAdminDriver(deps.config.adminUrl, {
+        sslCaFile: deps.config.sslCaFile,
+        onWarn: (message) => deps.logger?.warn?.({ sslCaFile: deps.config.sslCaFile }, message),
+      });
     } else {
       this.driver = null;
     }

@@ -158,6 +158,7 @@ export const EnvSchema = z.object({
 
   EPHEMERAL_PG_ADMIN_URL: optionalTrimmedString,
   EPHEMERAL_PG_CNPG_ADMIN_URL: optionalTrimmedString,
+  EPHEMERAL_PG_SSL_CA_FILE: optionalTrimmedString,
   EPHEMERAL_PG_ALLOWED_HOSTS: optionalTrimmedString,
   EPHEMERAL_PG_IN_CLUSTER_HOST: optionalTrimmedString,
   EPHEMERAL_PG_IN_CLUSTER_PORT: z.coerce.number().int().min(1).max(65535).default(5432),
@@ -256,6 +257,7 @@ export interface AppConfig {
   turnMaxWallClockMs: number;
 
   ephemeralPgAdminUrl?: string;
+  ephemeralPgSslCaFile?: string;
   ephemeralPgAllowedHosts: string[];
   ephemeralPgInClusterHost?: string;
   ephemeralPgInClusterPort: number;
@@ -452,6 +454,7 @@ export function loadConfig(
       parsed.EPHEMERAL_PG_CNPG_ADMIN_URL,
       parsed.EPHEMERAL_PG_IN_CLUSTER_SSLMODE,
     ),
+    ephemeralPgSslCaFile: parsed.EPHEMERAL_PG_SSL_CA_FILE,
     ephemeralPgAllowedHosts: parseCsvListEnv(parsed.EPHEMERAL_PG_ALLOWED_HOSTS, {
       lowercase: true,
     }),

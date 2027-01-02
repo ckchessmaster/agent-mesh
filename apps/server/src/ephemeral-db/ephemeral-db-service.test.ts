@@ -1,3 +1,6 @@
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { resolveEphemeralPgAdminUrl } from '../config.js';
 import {
@@ -8,6 +11,7 @@ import {
   EphemeralDbService,
   InMemoryEphemeralDbStore,
   normalizeK8sHostname,
+  resolvePgConnectionConfig,
   sanitizePgError,
   type EphemeralDbAdminClient,
   type EphemeralDbAdminDriver,
@@ -617,5 +621,79 @@ describe('Zero-copy CNPG host, secret & LAN discovery behavior', () => {
 
     expect(resolveEphemeralPgAdminUrl(undefined, 'not-a-url', 'require')).toBe('not-a-url');
     expect(resolveEphemeralPgAdminUrl(undefined, undefined, 'require')).toBeUndefined();
+  });
+});
+
+describe('resolvePgConnectionConfig (CNPG TLS CA verification)', () => {
+  const FAKE_CA_PEM = '-----BEGIN CERTIFICATE-----\nMIIFakeCaBundleForUnitTests\n-----END CERTIFICATE-----\n';
+
+  function writeTempCaFile(name: string): string {
+    const dir = mkdtempSync(join(tmpdir(), name));
+    const file = join(dir, 'ca.crt');
+    writeFileSync(file, FAKE_CA_PEM, 'utf8');
+    return file;
+  }
+
+  it('returns the URL unchanged when sslCaFile is omitted', () => {
+    const url = 'postgresql://admin:pw@cluster-rw.ns.svc:5432/ephemeral_admin?sslmode=require';
+    expect(resolvePgConnectionConfig(url)).toEqual({ connectionString: url });
+  });
+
+  it('leaves sslmode=disable untouched even when sslCaFile is provided', () => {
+    const caFile = writeTempCaFile('am-ephdb-disable');
+    const url = 'postgresql://admin:pw@cluster-rw.ns.svc:5432/ephemeral_admin?sslmode=disable';
+    expect(resolvePgConnectionConfig(url, caFile)).toEqual({ connectionString: url });
+  });
+
+  it.each(['require', 'verify-full'])(
+    'loads the CA PEM, strips sslmode, and sets ssl options for sslmode=%s',
+    (sslmode) => {
+      const caFile = writeTempCaFile(`am-ephdb-${sslmode}`);
+      const url = `postgresql://admin:pw@cluster-rw.ns.svc:5432/ephemeral_admin?sslmode=${sslmode}`;
+      const resolved = resolvePgConnectionConfig(url, caFile);
+      expect(resolved.connectionString).toBe(
+        'postgresql://admin:pw@cluster-rw.ns.svc:5432/ephemeral_admin',
+      );
+      expect(resolved.ssl?.ca).toBe(FAKE_CA_PEM);
+      expect(resolved.ssl?.rejectUnauthorized).toBe(true);
+      expect(resolved.ssl?.checkServerIdentity).toBeUndefined();
+    },
+  );
+
+  it('skips hostname checks for sslmode=verify-ca', () => {
+    const caFile = writeTempCaFile('am-ephdb-verify-ca');
+    const url = 'postgresql://admin:pw@cluster-rw.ns.svc:5432/ephemeral_admin?sslmode=verify-ca';
+    const resolved = resolvePgConnectionConfig(url, caFile);
+    expect(resolved.connectionString).toBe(
+      'postgresql://admin:pw@cluster-rw.ns.svc:5432/ephemeral_admin',
+    );
+    expect(resolved.ssl?.ca).toBe(FAKE_CA_PEM);
+    expect(typeof resolved.ssl?.checkServerIdentity).toBe('function');
+    expect(resolved.ssl?.checkServerIdentity?.()).toBeUndefined();
+  });
+
+  it('falls back to the raw URL when the CA file is missing (ENOENT) without throwing', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'am-ephdb-enoent'));
+    const missing = join(dir, 'ca.crt');
+    const url = 'postgresql://admin:pw@cluster-rw.ns.svc:5432/ephemeral_admin?sslmode=require';
+    expect(resolvePgConnectionConfig(url, missing)).toEqual({ connectionString: url });
+  });
+
+  it('warns once for a missing CA file and picks it up once the file materializes', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'am-ephdb-late'));
+    const late = join(dir, 'ca.crt');
+    const url = 'postgresql://admin:pw@cluster-rw.ns.svc:5432/ephemeral_admin?sslmode=require';
+    const warnings: string[] = [];
+    const onWarn = (msg: string) => warnings.push(msg);
+
+    expect(resolvePgConnectionConfig(url, late, onWarn)).toEqual({ connectionString: url });
+    // Second miss must not re-warn.
+    expect(resolvePgConnectionConfig(url, late, onWarn)).toEqual({ connectionString: url });
+    expect(warnings).toHaveLength(1);
+
+    writeFileSync(late, FAKE_CA_PEM, 'utf8');
+    const resolved = resolvePgConnectionConfig(url, late, onWarn);
+    expect(resolved.ssl?.ca).toBe(FAKE_CA_PEM);
+    expect(warnings).toHaveLength(1);
   });
 });

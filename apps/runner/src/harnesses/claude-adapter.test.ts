@@ -132,6 +132,34 @@ describe('ClaudeHarnessAdapter ENABLE_TOOL_SEARCH defaulting', () => {
     );
     expect(invocation.env.ENABLE_TOOL_SEARCH).toBe('true');
   });
+
+  it('defaults ENABLE_TOOL_SEARCH=false when a commandPrefix wrapper injects ANTHROPIC_BASE_URL', async () => {
+    // Wrappers like `aip` set ANTHROPIC_BASE_URL at runtime, so it is undefined
+    // inside buildInvocation even though the backend is not api.anthropic.com.
+    const invocation = await adapter.buildInvocation(
+      makeInvocationContext(makeRequest({ commandPrefix: ['aip'] })),
+    );
+    expect(invocation.env.ENABLE_TOOL_SEARCH).toBe('false');
+  });
+
+  it('respects an explicit ENABLE_TOOL_SEARCH override when commandPrefix is set', async () => {
+    const invocation = await adapter.buildInvocation(
+      makeInvocationContext(
+        makeRequest({
+          commandPrefix: ['aip'],
+          env: { ENABLE_TOOL_SEARCH: 'true' },
+        }),
+      ),
+    );
+    expect(invocation.env.ENABLE_TOOL_SEARCH).toBe('true');
+  });
+
+  it('leaves ENABLE_TOOL_SEARCH unset when baseEnv explicitly enables tool search without commandPrefix', async () => {
+    const invocation = await adapter.buildInvocation(
+      makeInvocationContext(makeRequest(), { baseEnv: { ENABLE_TOOL_SEARCH: 'true' } }),
+    );
+    expect(invocation.env.ENABLE_TOOL_SEARCH).toBe('true');
+  });
 });
 
 describe('ClaudeHarnessAdapter Plan Mode MCP allowlist', () => {

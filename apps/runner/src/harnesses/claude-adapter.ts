@@ -233,8 +233,14 @@ export class ClaudeHarnessAdapter implements CliHarnessAdapter {
     // deferred `tool_reference` flow, so `tools/call` for deferred MCP tools
     // silently never executes. Default it off for custom base URLs (full schemas
     // go into every prompt instead); an explicit ENABLE_TOOL_SEARCH from
-    // `request.env` or `baseEnv` always wins.
-    if (env.ENABLE_TOOL_SEARCH === undefined && !isAnthropicOfficialBaseUrl(env.ANTHROPIC_BASE_URL)) {
+    // `request.env` or `baseEnv` always wins. Companion wrappers (e.g. `aip`)
+    // inject ANTHROPIC_BASE_URL at runtime, so it is undefined here when
+    // commandPrefix is set — treat those providers as non-Anthropic too.
+    const hasCommandPrefix = Boolean(request.commandPrefix && request.commandPrefix.length > 0);
+    if (
+      env.ENABLE_TOOL_SEARCH === undefined &&
+      (hasCommandPrefix || !isAnthropicOfficialBaseUrl(env.ANTHROPIC_BASE_URL))
+    ) {
       env.ENABLE_TOOL_SEARCH = 'false';
     }
 
