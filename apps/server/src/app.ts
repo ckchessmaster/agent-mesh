@@ -736,6 +736,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     new EphemeralDbService({
       config: {
         adminUrl: config.ephemeralPgAdminUrl,
+        sslCaFile: config.ephemeralPgSslCaFile,
         controlPlaneDatabaseUrl: config.databaseUrl,
         allowedHosts: config.ephemeralPgAllowedHosts,
         inClusterHost: config.ephemeralPgInClusterHost,
