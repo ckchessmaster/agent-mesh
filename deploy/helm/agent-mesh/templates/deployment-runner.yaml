@@ -29,9 +29,10 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- if .Values.runner.tailscale.enabled }}
-      # Tailscale split-DNS mode: ensure_tailscale_dns() runs dnsmasq (--user=root,
-      # port 53) and rewrites /etc/resolv.conf, so the runner pod must stay UID 0
-      # with a writable rootfs. See runner.tailscale.runnerPodSecurityContext.
+      # Tailscale split-DNS mode: ensure_tailscale_dns() runs dnsmasq (--user=root
+      # --group=root, port 53; requires SETGID for setgroups) and rewrites
+      # /etc/resolv.conf, so the runner pod must stay UID 0 with a writable rootfs.
+      # See runner.tailscale.runnerPodSecurityContext.
       securityContext:
         {{- toYaml .Values.runner.tailscale.runnerPodSecurityContext | nindent 8 }}
       {{- else }}

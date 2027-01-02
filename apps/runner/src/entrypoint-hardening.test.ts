@@ -83,24 +83,44 @@ async function chmodTree(dir: string, mode: string): Promise<void> {
 
 describe('entrypoint harden_credential_ancestors', () => {
   it(
-    'clears g+w/o+w/setgid on HOME and workspaces roots and tightens auth-vault to 0700',
+    'sets workspaces to 3775, HOME to 755, and hardens only shallow auth-vault chains to 0700',
     async () => {
       if (process.platform === 'win32') return;
       const root = await makeTempDir('agentmesh-hardening-');
       const homeDir = path.join(root, 'home');
       const workspaces = path.join(root, 'workspaces');
       const stateRoot = path.join(workspaces, '.state');
-      const vaultDir = path.join(
-        stateRoot,
-        'auth-vault',
+      const authVaultRoot = path.join(stateRoot, 'auth-vault');
+      const companionProfileDir = path.join(
+        authVaultRoot,
         'companion',
         '11111111-2222-4333-8444-555555555555',
         'default',
-        '.config',
-        'aip',
+      );
+      const vaultDir = path.join(companionProfileDir, '.config', 'aip');
+      const companionDotAip = path.join(companionProfileDir, '.aip');
+      const harnessProfileDir = path.join(authVaultRoot, 'harness', 'agy', 'default');
+      const harnessConfigAip = path.join(harnessProfileDir, 'config', 'aip');
+      const harnessHomeAip = path.join(harnessProfileDir, 'home', '.aip');
+      const deepCacheSentinel = path.join(
+        harnessProfileDir,
+        'home',
+        '.cache',
+        'go-build',
+        '00',
       );
       const tailscaleDir = path.join(stateRoot, 'tailscale');
-      for (const dir of [homeDir, workspaces, stateRoot, vaultDir, tailscaleDir]) {
+      for (const dir of [
+        homeDir,
+        workspaces,
+        stateRoot,
+        vaultDir,
+        companionDotAip,
+        harnessConfigAip,
+        harnessHomeAip,
+        deepCacheSentinel,
+        tailscaleDir,
+      ]) {
         await fs.mkdir(dir, { recursive: true });
       }
 
@@ -109,19 +129,22 @@ describe('entrypoint harden_credential_ancestors', () => {
       await fs.chmod(homeDir, 0o2777);
       await fs.chmod(workspaces, 0o2775);
       await fs.chmod(stateRoot, 0o700);
-      await chmodTree(path.join(stateRoot, 'auth-vault'), '2770');
+      await chmodTree(authVaultRoot, '2770');
       await fs.chmod(tailscaleDir, 0o2770);
 
       // Reproduce pre-existing group-writable unmanaged files inside the aip vault dir
       // and ensure tailscale files are left untouched.
       const sessionLock = path.join(vaultDir, 'session.lock');
       const updateCheck = path.join(vaultDir, 'update-check');
+      const harnessAipFile = path.join(harnessHomeAip, 'session.json');
       const tailscaleState = path.join(tailscaleDir, 'tailscaled.state');
       await fs.writeFile(sessionLock, '');
       await fs.writeFile(updateCheck, '');
+      await fs.writeFile(harnessAipFile, '{}');
       await fs.writeFile(tailscaleState, '');
       await fs.chmod(sessionLock, 0o660);
       await fs.chmod(updateCheck, 0o660);
+      await fs.chmod(harnessAipFile, 0o660);
       await fs.chmod(tailscaleState, 0o660);
 
       const runnerPath = await buildRunner(root);
@@ -131,35 +154,69 @@ describe('entrypoint harden_credential_ancestors', () => {
         STATE_ROOT: stateRoot,
       });
 
-      // Roots are traversable but not group/world-writable, and setgid is gone
-      // (plain `chmod 0755` in GNU coreutils can preserve the setgid bit).
+      // HOME stays 0755; workspaces becomes 3775 so both aip's sticky-bit check
+      // and Kubernetes OnRootMismatch (Gid + 0770 + ModeSetgid) pass.
       expect(await dirMode(homeDir)).toBe('755');
-      expect(await dirMode(workspaces)).toBe('755');
+      expect(await dirMode(workspaces)).toBe('3775');
       expect(await dirMode(stateRoot)).toBe('700');
 
-      // Every directory under auth-vault is tightened to 0700 (no setgid).
-      const { stdout } = await execFileAsync('find', [
-        path.join(stateRoot, 'auth-vault'),
-        '-type',
-        'd',
-        '-printf',
-        '%m\n',
-      ]);
-      const modes = stdout.trim().split('\n');
-      expect(modes.length).toBeGreaterThan(1);
-      for (const mode of modes) {
-        expect(mode).toBe('700');
+      // Shallow companion and harness credential ancestor chains are tightened to 0700 (no setgid).
+      const shallowDirs = [
+        authVaultRoot,
+        path.join(authVaultRoot, 'companion'),
+        path.join(authVaultRoot, 'companion', '11111111-2222-4333-8444-555555555555'),
+        companionProfileDir,
+        path.join(companionProfileDir, '.config'),
+        vaultDir,
+        companionDotAip,
+        path.join(authVaultRoot, 'harness'),
+        path.join(authVaultRoot, 'harness', 'agy'),
+        harnessProfileDir,
+        path.join(harnessProfileDir, 'config'),
+        harnessConfigAip,
+        path.join(harnessProfileDir, 'home'),
+        harnessHomeAip,
+      ];
+      for (const dir of shallowDirs) {
+        expect(await dirMode(dir), `expected 700 for ${dir}`).toBe('700');
       }
 
-      // Unmanaged regular files in companion aip vault dir are tightened to 0600.
+      // Deep runtime cache subdirs under harness/agy/default/home are NOT traversed.
+      expect(await dirMode(deepCacheSentinel)).toBe('2770');
+
+      // Unmanaged regular files in companion and harness aip dirs are tightened to 0600.
       expect(await dirMode(sessionLock)).toBe('600');
       expect(await dirMode(updateCheck)).toBe('600');
+      expect(await dirMode(harnessAipFile)).toBe('600');
 
       // The tailscale sidecar dir and files are deliberately left untouched.
       expect(await dirMode(tailscaleDir)).toBe('2770');
       expect(await dirMode(tailscaleState)).toBe('660');
     },
   );
+
+  it('upgrades workspaces from 0755 to 3775 on live-pod restart', async () => {
+    if (process.platform === 'win32') return;
+    const root = await makeTempDir('agentmesh-hardening-upgrade-');
+    const homeDir = path.join(root, 'home');
+    const workspaces = path.join(root, 'workspaces');
+    const stateRoot = path.join(workspaces, '.state');
+    for (const dir of [homeDir, workspaces, stateRoot]) {
+      await fs.mkdir(dir, { recursive: true });
+    }
+    await fs.chmod(homeDir, 0o2777);
+    await fs.chmod(workspaces, 0o755);
+
+    const runnerPath = await buildRunner(root);
+    await runHardening(runnerPath, {
+      HOME_DIR: homeDir,
+      WORKSPACES_ROOT: workspaces,
+      STATE_ROOT: stateRoot,
+    });
+
+    expect(await dirMode(homeDir)).toBe('755');
+    expect(await dirMode(workspaces)).toBe('3775');
+  });
 
   it('succeeds when auth-vault does not exist yet (fresh boot)', async () => {
     if (process.platform === 'win32') return;
@@ -181,7 +238,7 @@ describe('entrypoint harden_credential_ancestors', () => {
     });
 
     expect(await dirMode(homeDir)).toBe('755');
-    expect(await dirMode(workspaces)).toBe('755');
+    expect(await dirMode(workspaces)).toBe('3775');
   });
 });
 
@@ -270,5 +327,86 @@ describe('entrypoint atomic state sync and aip session guard', () => {
     expect(await dirMode(restoredPath)).toBe('600');
     const entries = await fs.readdir(path.join(homeDir, '.config', 'aip'));
     expect(entries).toEqual(['session.json']);
+  });
+
+  it('restore_runner_state excludes and prunes transient .local/bin updater artifacts', async () => {
+    if (process.platform === 'win32') return;
+    const root = await makeTempDir('agentmesh-restore-bin-');
+    const homeDir = path.join(root, 'home');
+    const stateRoot = path.join(root, 'state');
+    const stateBin = path.join(stateRoot, '.local', 'bin');
+    const homeBin = path.join(homeDir, '.local', 'bin');
+    await fs.mkdir(stateBin, { recursive: true });
+    await fs.mkdir(homeBin, { recursive: true });
+
+    const active = ['agy', 'aip', 'uv', 'uvx'];
+    const transient = ['agy.123.old', 'aip.new', 'aip.tmp', 'aip.tmp.99'];
+    for (const name of [...active, ...transient]) {
+      await fs.writeFile(path.join(stateBin, name), `bin-${name}`);
+    }
+
+    const source = await fs.readFile(scriptPath, 'utf8');
+    const fn = extractShellFunction(source, 'restore_runner_state');
+    const runnerPath = path.join(root, 'restore-bin.sh');
+    await fs.writeFile(
+      runnerPath,
+      `#!/usr/bin/env bash\nset -euo pipefail\nSTATE_DIRS=(.config .aip)\n${fn}\nrestore_runner_state\necho RESTORED\n`,
+      { encoding: 'utf8', mode: 0o755 },
+    );
+    const { stdout } = await execFileAsync('bash', [runnerPath], {
+      env: { PATH: process.env.PATH, HOME_DIR: homeDir, STATE_ROOT: stateRoot },
+    });
+    expect(stdout).toContain('RESTORED');
+
+    expect((await fs.readdir(homeBin)).sort()).toEqual([...active].sort());
+    for (const name of active) {
+      expect(await dirMode(path.join(homeBin, name))).toBe('755');
+    }
+    expect((await fs.readdir(stateBin)).sort()).toEqual([...active].sort());
+
+    // Re-running restore skips unchanged active binaries (preserves inode)
+    const beforeIno = (await fs.stat(path.join(homeBin, 'agy'))).ino;
+    await execFileAsync('bash', [runnerPath], {
+      env: { PATH: process.env.PATH, HOME_DIR: homeDir, STATE_ROOT: stateRoot },
+    });
+    expect((await fs.stat(path.join(homeBin, 'agy'))).ino).toBe(beforeIno);
+  });
+
+  it('sync_runner_state skips transient .local/bin artifacts without deleting from HOME and prunes stale .old in STATE_ROOT', async () => {
+    if (process.platform === 'win32') return;
+    const root = await makeTempDir('agentmesh-sync-bin-');
+    const homeDir = path.join(root, 'home');
+    const stateRoot = path.join(root, 'state');
+    const homeBin = path.join(homeDir, '.local', 'bin');
+    const stateBin = path.join(stateRoot, '.local', 'bin');
+    await fs.mkdir(homeBin, { recursive: true });
+    await fs.mkdir(stateBin, { recursive: true });
+
+    const active = ['agy', 'aip', 'uv', 'uvx'];
+    const transient = ['agy.456.old', 'aip.new', 'aip.tmp', 'aip.tmp.77'];
+    for (const name of [...active, ...transient]) {
+      await fs.writeFile(path.join(homeBin, name), `bin-${name}`);
+    }
+    await fs.writeFile(path.join(stateBin, 'agy.123.old'), 'stale');
+
+    const source = await fs.readFile(scriptPath, 'utf8');
+    const fn = extractShellFunction(source, 'sync_runner_state');
+    const runnerPath = path.join(root, 'sync-bin.sh');
+    await fs.writeFile(
+      runnerPath,
+      `#!/usr/bin/env bash\nset -euo pipefail\nSTATE_DIRS=(.config .aip)\n${fn}\nsync_runner_state\necho SYNCED\n`,
+      { encoding: 'utf8', mode: 0o755 },
+    );
+    const { stdout } = await execFileAsync('bash', [runnerPath], {
+      env: { PATH: process.env.PATH, HOME_DIR: homeDir, STATE_ROOT: stateRoot },
+    });
+    expect(stdout).toContain('SYNCED');
+
+    expect((await fs.readdir(stateBin)).sort()).toEqual([...active].sort());
+    for (const name of active) {
+      expect(await dirMode(path.join(stateBin, name))).toBe('755');
+    }
+    // HOME/.local/bin transient files must not be deleted at runtime
+    expect((await fs.readdir(homeBin)).sort()).toEqual([...active, ...transient].sort());
   });
 });

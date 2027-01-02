@@ -494,12 +494,88 @@ describe('entrypoint ensure_tailscale_dns (split-DNS helper)', () => {
     if (decoy.pid !== undefined) spawnedPids.push(decoy.pid);
   });
 
-  it('passes --user=root and --group=root to dnsmasq so dropped CAP_SETGID does not fail on dip', async () => {
+  it('passes --user=root and --group=root to dnsmasq so CAP_SETUID is not needed (CAP_SETGID is still required for setgroups)', async () => {
     const source = await fs.readFile(scriptPath, 'utf8');
     const dnsFn = extractShellFunction(source, 'ensure_tailscale_dns');
     expect(dnsFn).toContain('--user=root');
     expect(dnsFn).toContain('--group=root');
   });
+
+  it('grants SETGID (and not SETUID) in tailscale runnerSecurityContext while keeping default runner dropped', async () => {
+    const valuesPath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      '../../../deploy/helm/agent-mesh/values.yaml',
+    );
+    const values = await fs.readFile(valuesPath, 'utf8');
+
+    const defaultRunnerMatch = values.match(
+      /^  securityContext:\n([\s\S]*?)^  # Optional Tailscale/m,
+    );
+    expect(defaultRunnerMatch, 'default runner.securityContext block must exist').not.toBeNull();
+    expect(defaultRunnerMatch![1]).toContain('- ALL');
+    expect(defaultRunnerMatch![1]).not.toMatch(/^\s+add:/m);
+
+    const tsSecurityMatch = values.match(
+      /^    runnerSecurityContext:\n([\s\S]*?)^    resources:/m,
+    );
+    expect(tsSecurityMatch, 'runner.tailscale.runnerSecurityContext block must exist').not.toBeNull();
+    const caps = tsSecurityMatch![1];
+    expect(caps).toContain('- NET_BIND_SERVICE');
+    expect(caps).toContain('- DAC_OVERRIDE');
+    expect(caps).toContain('- SETGID');
+    expect(caps).not.toContain('- SETUID');
+  });
+
+  it('watchdog backs off immediately on Operation not permitted instead of retrying every interval', async () => {
+    const dir = await makeTempDir();
+    const resolvConf = await writeResolvConf(dir, 'nameserver 10.96.0.10\n');
+    const attemptsLog = path.join(dir, 'attempts.log');
+    const mockDir = await writeMockDnsmasq(
+      dir,
+      [
+        `echo attempt >> '${attemptsLog}'`,
+        'echo "dnsmasq: failed to change group-id to root: Operation not permitted" >&2',
+        'exit 5',
+      ].join('\n'),
+    );
+    const source = await fs.readFile(scriptPath, 'utf8');
+    const procFn = extractShellFunction(source, 'proc_is_alive');
+    const dnsFn = extractShellFunction(source, 'ensure_tailscale_dns');
+    const watchdogFn = extractShellFunction(source, 'tailscale_dns_watchdog');
+    const runnerPath = path.join(dir, 'watchdog-backoff.sh');
+    await fs.writeFile(
+      runnerPath,
+      [
+        '#!/usr/bin/env bash',
+        'set -euo pipefail',
+        procFn,
+        dnsFn,
+        watchdogFn,
+        'export TAILSCALE_DNS_WATCHDOG_INTERVAL=1',
+        'export TAILSCALE_DNS_WATCHDOG_MAX_INTERVAL=60',
+        'tailscale_dns_watchdog &',
+        'WD_PID=$!',
+        'sleep 3.5',
+        'kill "$WD_PID" 2>/dev/null || true',
+        'wait "$WD_PID" 2>/dev/null || true',
+      ].join('\n'),
+      { encoding: 'utf8', mode: 0o755 },
+    );
+
+    const env = {
+      ...process.env,
+      PATH: `${mockDir}:${process.env.PATH ?? ''}`,
+      SIDECAR_ENABLED: 'true',
+      TAILSCALE_DNS_ASSUME_INTERFACE: 'true',
+      TAILSCALE_RESOLV_CONF: resolvConf,
+      TAILSCALE_DNS_STATE_DIR: dir,
+    };
+
+    const { stdout } = await execFileAsync('bash', [runnerPath], { env, timeout: 15_000 });
+    expect(stdout).toContain('Backing off dnsmasq split-DNS retries to 60s due to missing capability');
+    const attempts = (await fs.readFile(attemptsLog, 'utf8')).trim().split('\n').filter(Boolean);
+    expect(attempts).toHaveLength(1);
+  }, 20_000);
 
   it('tightens restored non-executable state files to 0o600 so aip rejects no group-writable credentials', async () => {
     const source = await fs.readFile(scriptPath, 'utf8');

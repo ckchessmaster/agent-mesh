@@ -122,22 +122,56 @@ chmod 700 "${STATE_ROOT}/.local" 2>/dev/null || true
 # with permissive modes, and fsGroup + setgid inheritance leaves auth-vault
 # subdirectories at 2770. `aip` refuses to read or write credentials when ANY
 # ancestor of $XDG_CONFIG_HOME/aip is group- or world-writable without the
-# sticky bit ("aip: credential unsafe or unavailable storage"). Use `g-s`
-# explicitly: plain `chmod 0755` in GNU coreutils can preserve an existing
-# setgid bit on directories. Best-effort only, so a mount we do not own (local
-# or CI test mounts) never breaks startup. ${STATE_ROOT}/tailscale is
-# deliberately left untouched (it belongs to the tailscale sidecar).
+# sticky bit ("aip: credential unsafe or unavailable storage"). HOME gets 0755
+# (emptyDir); $WORKSPACES_ROOT gets 3775 (u=rwx,g=rwx,o=rx,u-s,g+s,+t) so it
+# satisfies both `aip`'s sticky-bit ancestor check and Kubernetes
+# fsGroupChangePolicy: OnRootMismatch (requiresPermissionChange checks GID ==
+# fsGroup, 0770 subset of .Perm(), and ModeSetgid). Use `g-s` explicitly where
+# clearing setgid: plain `chmod 0755` in GNU coreutils can preserve an existing
+# setgid bit on directories. Only shallow credential ancestor chains inside
+# auth-vault are visited (never descending into runtime caches/sessions under
+# harness/agy/default/home, projects/, or session-state/). Best-effort only, so
+# a mount we do not own (local or CI test mounts) never breaks startup.
+# ${STATE_ROOT}/tailscale is deliberately left untouched (it belongs to the
+# tailscale sidecar).
 harden_credential_ancestors() {
     chmod u=rwx,go=rx,g-s "$HOME_DIR" 2>/dev/null || true
-    chmod u=rwx,go=rx,g-s "$WORKSPACES_ROOT" 2>/dev/null || true
+    chmod u=rwx,g=rwx,o=rx,u-s,g+s,+t "$WORKSPACES_ROOT" 2>/dev/null || true
     local vault_dir="${STATE_ROOT}/auth-vault"
     if [[ -d "$vault_dir" ]]; then
-        find "$vault_dir" -type d -exec chmod u=rwx,go=,g-s {} + 2>/dev/null || true
-        for aip_dir in "$vault_dir"/companion/*/*/.config/aip "$vault_dir"/companion/*/*/.aip; do
-            if [[ -d "$aip_dir" && ! -L "$aip_dir" ]]; then
-                find "$aip_dir" -maxdepth 1 -type f -exec chmod 600 {} + 2>/dev/null || true
-            fi
-        done
+        (
+            shopt -s nullglob
+            for d in \
+                "$vault_dir" \
+                "$vault_dir"/companion \
+                "$vault_dir"/companion/* \
+                "$vault_dir"/companion/*/* \
+                "$vault_dir"/companion/*/*/.[!.]* \
+                "$vault_dir"/companion/*/*/.config/aip \
+                "$vault_dir"/harness \
+                "$vault_dir"/harness/* \
+                "$vault_dir"/harness/*/* \
+                "$vault_dir"/harness/*/*/config \
+                "$vault_dir"/harness/*/*/config/aip \
+                "$vault_dir"/harness/*/*/home \
+                "$vault_dir"/harness/*/*/home/.aip; do
+                if [[ -d "$d" && ! -L "$d" ]]; then
+                    cur_mode="$(stat -c '%a' "$d" 2>/dev/null || true)"
+                    if [[ "$cur_mode" != "700" ]]; then
+                        chmod u=rwx,go=,g-s "$d" 2>/dev/null || true
+                    fi
+                fi
+            done
+            for aip_dir in \
+                "$vault_dir"/companion/*/*/.config/aip \
+                "$vault_dir"/companion/*/*/.aip \
+                "$vault_dir"/harness/*/*/config/aip \
+                "$vault_dir"/harness/*/*/home/.aip; do
+                if [[ -d "$aip_dir" && ! -L "$aip_dir" ]]; then
+                    find "$aip_dir" -maxdepth 1 -type f ! -perm 0600 -exec chmod 600 {} + 2>/dev/null || true
+                fi
+            done
+        )
     fi
 }
 harden_credential_ancestors
@@ -337,6 +371,7 @@ restore_runner_state() {
         python3 - "$STATE_ROOT" "$HOME_DIR" "${STATE_DIRS[@]}" <<'PY' || true
 import os
 import shutil
+import stat
 import sys
 
 state_root = sys.argv[1]
@@ -355,10 +390,17 @@ skip_dirs = {
     "backups",
 }
 
+def is_transient_bin_artifact(fname):
+    return (
+        fname.endswith((".old", ".new", ".tmp"))
+        or ".tmp." in fname
+    )
+
 def restore_tree(src_root, dst_root, chmod_exec=False):
     if not os.path.isdir(src_root) or os.path.islink(dst_root):
         return
     dir_mode = 0o755 if chmod_exec else 0o700
+    target_mode = 0o755 if chmod_exec else 0o600
     os.makedirs(dst_root, mode=dir_mode, exist_ok=True)
     if not chmod_exec:
         try:
@@ -390,14 +432,36 @@ def restore_tree(src_root, dst_root, chmod_exec=False):
         dirs[:] = kept_dirs
 
         for fname in files:
-            if ".tmp." in fname:
-                continue
             src_file = os.path.join(current_root, fname)
             dst_file = os.path.join(dst_dir, fname)
+            if chmod_exec and is_transient_bin_artifact(fname):
+                if not os.path.islink(src_file):
+                    try:
+                        os.remove(src_file)
+                    except OSError:
+                        pass
+                continue
+            if ".tmp." in fname:
+                continue
             if os.path.islink(src_file) or os.path.islink(dst_file):
                 continue
             try:
-                tmp_file = f"{dst_file}.tmp.{os.getpid()}"
+                src_st = os.stat(src_file)
+            except OSError:
+                continue
+            try:
+                dst_st = os.stat(dst_file)
+                if dst_st.st_size == src_st.st_size and int(dst_st.st_mtime) == int(src_st.st_mtime):
+                    if stat.S_IMODE(dst_st.st_mode) != target_mode:
+                        try:
+                            os.chmod(dst_file, target_mode)
+                        except OSError:
+                            pass
+                    continue
+            except OSError:
+                pass
+            tmp_file = f"{dst_file}.tmp.{os.getpid()}"
+            try:
                 shutil.copy2(src_file, tmp_file)
                 os.chmod(tmp_file, 0o755 if chmod_exec else 0o600)
                 os.replace(tmp_file, dst_file)
@@ -420,6 +484,7 @@ PY
             fi
         done
         if [[ -d "${STATE_ROOT}/.local/bin" ]]; then
+            find "${STATE_ROOT}/.local/bin" -maxdepth 1 -type f \( -name '*.old' -o -name '*.new' -o -name '*.tmp' -o -name '*.tmp.*' \) -delete 2>/dev/null || true
             cp -a "${STATE_ROOT}/.local/bin/." "${HOME_DIR}/.local/bin/" 2>/dev/null || true
             chmod 755 "${HOME_DIR}/.local/bin/"* 2>/dev/null || true
         fi
@@ -594,6 +659,12 @@ def is_valid_aip_session_file(file_path):
     except Exception:
         return False
 
+def is_transient_bin_artifact(fname):
+    return (
+        fname.endswith((".old", ".new", ".tmp"))
+        or ".tmp." in fname
+    )
+
 def sync_tree(src_root, dst_root, is_exec=False):
     if not os.path.isdir(src_root) or os.path.islink(src_root):
         return
@@ -622,7 +693,7 @@ def sync_tree(src_root, dst_root, is_exec=False):
         dirs[:] = kept_dirs
 
         for fname in files:
-            if ".tmp." in fname or fname.endswith(sqlite_sidecars):
+            if (is_exec and is_transient_bin_artifact(fname)) or ".tmp." in fname or fname.endswith(sqlite_sidecars):
                 continue
             src_file = os.path.join(current_root, fname)
             if os.path.islink(src_file):
@@ -655,6 +726,17 @@ def sync_tree(src_root, dst_root, is_exec=False):
                         os.remove(tmp_file)
                     except OSError:
                         pass
+
+    if is_exec:
+        try:
+            for entry in os.scandir(dst_root):
+                if entry.name.endswith(".old") and entry.is_file(follow_symlinks=False):
+                    try:
+                        os.remove(entry.path)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
 
 for d in state_dirs:
     sync_tree(os.path.join(home_root, d), os.path.join(state_root, d))
@@ -867,9 +949,35 @@ ensure_tailscale_dns() {
 # next tick restarts the forwarder — or falls back to 100.100.100.100 if
 # dnsmasq cannot bind — without requiring a pod restart.
 tailscale_dns_watchdog() {
+    local base_interval="${TAILSCALE_DNS_WATCHDOG_INTERVAL:-30}"
+    local max_interval="${TAILSCALE_DNS_WATCHDOG_MAX_INTERVAL:-1800}"
+    local state_dir="${TAILSCALE_DNS_STATE_DIR:-/tmp}"
+    local pid_file="${state_dir}/dnsmasq-tailscale.pid"
+    local err_file="${state_dir}/dnsmasq-tailscale.err"
+    local sleep_interval="$base_interval"
+    local perm_warned=0
     while true; do
-        sleep "${TAILSCALE_DNS_WATCHDOG_INTERVAL:-30}"
+        sleep "$sleep_interval"
         ensure_tailscale_dns || true
+        local current_pid=""
+        if [[ -s "$pid_file" ]]; then
+            current_pid="$(tr -d '[:space:]' < "$pid_file" 2>/dev/null || true)"
+        fi
+        if proc_is_alive "$current_pid"; then
+            sleep_interval="$base_interval"
+            perm_warned=0
+        elif [[ -f "$err_file" ]] && grep -q "Operation not permitted" "$err_file" 2>/dev/null; then
+            sleep_interval="$max_interval"
+            if (( perm_warned == 0 )); then
+                echo "[entrypoint] Backing off dnsmasq split-DNS retries to ${max_interval}s due to missing capability"
+                perm_warned=1
+            fi
+        else
+            sleep_interval=$(( sleep_interval * 2 ))
+            if (( sleep_interval > max_interval )); then
+                sleep_interval="$max_interval"
+            fi
+        fi
     done
 }
 
