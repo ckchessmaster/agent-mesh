@@ -1592,8 +1592,8 @@ export function RoutingConsole({
                     <div className="min-w-0 space-y-2.5">
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0 flex-1">
-                          <div className="flex min-w-0 items-center gap-2">
-                            <span className="truncate text-sm font-semibold text-[var(--text-primary)]">
+                          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+                            <span className="min-w-0 break-words text-sm font-semibold leading-snug text-[var(--text-primary)]">
                               {p.name}
                             </span>
                             <span className="shrink-0 rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[var(--text-secondary)]">
