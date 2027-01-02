@@ -1,0 +1,48 @@
+{{- if eq (include "agent-mesh.ephemeralDbUsesLanDiscovery" .) "true" }}
+{{- $saName := include "agent-mesh.serverServiceAccountName" . }}
+{{- $roleName := printf "%s-ephemeral-db-lan-reader" (include "agent-mesh.serverServiceAccountName" .) | trunc 63 | trimSuffix "-" }}
+{{- $lanSvcName := printf "%s-lan" (include "agent-mesh.ephemeralDbClusterName" .) }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $saName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agent-mesh.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+---
+# Minimal read-only Role so agent-mesh-server can discover the LoadBalancer
+# IP/hostname assigned to the ephemeral DB LAN Service without manual copying.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $roleName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agent-mesh.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+rules:
+  - apiGroups: [""]
+    resources:
+      - services
+    resourceNames:
+      - {{ $lanSvcName | quote }}
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $roleName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agent-mesh.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+subjects:
+  - kind: ServiceAccount
+    name: {{ $saName }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $roleName }}
+{{- end }}

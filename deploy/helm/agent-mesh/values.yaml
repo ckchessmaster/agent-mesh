@@ -120,13 +120,21 @@ server:
       subject: "mailto:admin@local.chriskingdon.com"
     ephemeralDb:
       # Explicit allowlist of non-prod Postgres host[:port] entries (comma-separated).
+      # When empty and top-level ephemeralDb.enabled=true, defaults to both FQDN and CNPG short forms:
+      # "<clusterName>-rw.<ns>.svc.cluster.local:<inClusterPort>,<clusterName>-rw.<ns>:<inClusterPort>".
+      # Setting this non-empty strictly replaces the auto-derived list.
       # Fail-closed: provisioner refuses DDL if empty or matching DATABASE_URL host:port.
       allowedHosts: ""
+      # Defaults to "<clusterName>-rw.<ns>.svc.cluster.local" when top-level ephemeralDb.enabled=true.
       inClusterHost: ""
       inClusterPort: 5432
       inClusterSslmode: "require"
+      # Optional static LAN hostname or IP override. When empty and ephemeralDb.lan.enabled=true:
+      # - Uses the first hostname from ephemeralDb.lan.annotations["external-dns.alpha.kubernetes.io/hostname"] if set.
+      # - Otherwise discovers <clusterName>-lan's .status.loadBalancer.ingress[0] at runtime (LoadBalancer only).
       lanHost: ""
-      lanPort: 5432
+      # Defaults to ephemeralDb.lan.port (5432) when ephemeralDb.lan.enabled=true, otherwise 5432.
+      lanPort: null
       lanSslmode: "require"
       defaultTtlMinutes: 60
       maxTtlMinutes: 240

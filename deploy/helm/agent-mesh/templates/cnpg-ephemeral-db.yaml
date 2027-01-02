@@ -2,7 +2,7 @@
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
 metadata:
-  name: {{ .Values.ephemeralDb.clusterName | default (printf "%s-ephemeral-pg" (include "agent-mesh.fullname" .)) }}
+  name: {{ include "agent-mesh.ephemeralDbClusterName" . }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "agent-mesh.labels" . | nindent 4 }}
@@ -39,7 +39,7 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ .Values.ephemeralDb.clusterName | default (printf "%s-ephemeral-pg" (include "agent-mesh.fullname" .)) }}-lan
+  name: {{ include "agent-mesh.ephemeralDbClusterName" . }}-lan
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "agent-mesh.labels" . | nindent 4 }}
@@ -58,7 +58,7 @@ spec:
     {{- toYaml . | nindent 4 }}
   {{- end }}
   selector:
-    cnpg.io/cluster: {{ .Values.ephemeralDb.clusterName | default (printf "%s-ephemeral-pg" (include "agent-mesh.fullname" .)) }}
+    cnpg.io/cluster: {{ include "agent-mesh.ephemeralDbClusterName" . }}
     cnpg.io/instanceRole: primary
   ports:
     - name: postgres

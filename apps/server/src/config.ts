@@ -157,6 +157,7 @@ export const EnvSchema = z.object({
     .default(2 * 60 * 60 * 1000),
 
   EPHEMERAL_PG_ADMIN_URL: optionalTrimmedString,
+  EPHEMERAL_PG_CNPG_ADMIN_URL: optionalTrimmedString,
   EPHEMERAL_PG_ALLOWED_HOSTS: optionalTrimmedString,
   EPHEMERAL_PG_IN_CLUSTER_HOST: optionalTrimmedString,
   EPHEMERAL_PG_IN_CLUSTER_PORT: z.coerce.number().int().min(1).max(65535).default(5432),
@@ -164,6 +165,8 @@ export const EnvSchema = z.object({
     .enum(['disable', 'allow', 'prefer', 'require', 'verify-ca', 'verify-full'])
     .default('require'),
   EPHEMERAL_PG_LAN_HOST: optionalTrimmedString,
+  EPHEMERAL_PG_LAN_SERVICE_NAME: optionalTrimmedString,
+  EPHEMERAL_PG_LAN_SERVICE_NAMESPACE: optionalTrimmedString,
   EPHEMERAL_PG_LAN_PORT: z.coerce.number().int().min(1).max(65535).default(5432),
   EPHEMERAL_PG_LAN_SSLMODE: z
     .enum(['disable', 'allow', 'prefer', 'require', 'verify-ca', 'verify-full'])
@@ -258,6 +261,8 @@ export interface AppConfig {
   ephemeralPgInClusterPort: number;
   ephemeralPgInClusterSslmode: string;
   ephemeralPgLanHost?: string;
+  ephemeralPgLanServiceName?: string;
+  ephemeralPgLanServiceNamespace?: string;
   ephemeralPgLanPort: number;
   ephemeralPgLanSslmode: string;
   ephemeralDbDefaultTtlMinutes: number;
@@ -305,6 +310,29 @@ export function parseRunnerTokensEnv(raw: string | undefined): RunnerTokenConfig
     entries.push({ id, token });
   }
   return entries;
+}
+
+/**
+ * Selects the ephemeral DB admin URL, preferring an explicit EPHEMERAL_PG_ADMIN_URL
+ * override verbatim and otherwise falling back to CNPG's auto-wired `-app` Secret URI
+ * with `sslmode` appended if absent.
+ */
+export function resolveEphemeralPgAdminUrl(
+  explicitUrl: string | undefined,
+  cnpgUrl: string | undefined,
+  defaultSslmode: string,
+): string | undefined {
+  if (explicitUrl) return explicitUrl;
+  if (!cnpgUrl) return undefined;
+  try {
+    const parsed = new URL(cnpgUrl);
+    if (!parsed.searchParams.has('sslmode')) {
+      parsed.searchParams.set('sslmode', defaultSslmode);
+    }
+    return parsed.toString();
+  } catch {
+    return cnpgUrl;
+  }
 }
 
 export function loadConfig(
@@ -419,7 +447,11 @@ export function loadConfig(
     turnInactivityTimeoutMs: parsed.TURN_INACTIVITY_TIMEOUT_MS,
     turnMaxWallClockMs: parsed.TURN_MAX_WALL_CLOCK_MS,
 
-    ephemeralPgAdminUrl: parsed.EPHEMERAL_PG_ADMIN_URL,
+    ephemeralPgAdminUrl: resolveEphemeralPgAdminUrl(
+      parsed.EPHEMERAL_PG_ADMIN_URL,
+      parsed.EPHEMERAL_PG_CNPG_ADMIN_URL,
+      parsed.EPHEMERAL_PG_IN_CLUSTER_SSLMODE,
+    ),
     ephemeralPgAllowedHosts: parseCsvListEnv(parsed.EPHEMERAL_PG_ALLOWED_HOSTS, {
       lowercase: true,
     }),
@@ -427,6 +459,8 @@ export function loadConfig(
     ephemeralPgInClusterPort: parsed.EPHEMERAL_PG_IN_CLUSTER_PORT,
     ephemeralPgInClusterSslmode: parsed.EPHEMERAL_PG_IN_CLUSTER_SSLMODE,
     ephemeralPgLanHost: parsed.EPHEMERAL_PG_LAN_HOST,
+    ephemeralPgLanServiceName: parsed.EPHEMERAL_PG_LAN_SERVICE_NAME,
+    ephemeralPgLanServiceNamespace: parsed.EPHEMERAL_PG_LAN_SERVICE_NAMESPACE,
     ephemeralPgLanPort: parsed.EPHEMERAL_PG_LAN_PORT,
     ephemeralPgLanSslmode: parsed.EPHEMERAL_PG_LAN_SSLMODE,
     ephemeralDbDefaultTtlMinutes: parsed.EPHEMERAL_DB_DEFAULT_TTL_MINUTES,
